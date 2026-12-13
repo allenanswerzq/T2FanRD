@@ -11,7 +11,14 @@ mod sensor;
 use std::{
     fs::File,
     io::Write,
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    },
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -25,7 +32,12 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use crate::{config::Config, control::Control, curve::Curve, fan::Fans};
+use crate::{
+    config::Config,
+    control::Control,
+    curve::Curve,
+    fan::{Fans, Mode},
+};
 
 const PID_FILE: &str = "/run/t2fand.pid";
 const TRACE_EVERY: Duration = Duration::from_secs(1);
@@ -70,25 +82,40 @@ fn run(cli: &Cli) -> Result<()> {
     }
 
     let config = Config::load(&cli.config)?;
-    let mut curves = config
-        .curves
-        .iter()
-        .map(Curve::open)
-        .collect::<Result<Vec<_>>>()?;
+    let need_curves = !cli.full_speed || cli.trace || cli.dry_run;
+    let mut curves = if need_curves {
+        config
+            .curves
+            .iter()
+            .map(Curve::open)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let mut control = Control::new(config.output);
 
-    let _lock = if cli.dry_run { None } else { Some(lock()?) };
+    let mode = if cli.dry_run {
+        Mode::DryRun
+    } else {
+        Mode::Control
+    };
+    let _lock = if mode == Mode::DryRun {
+        None
+    } else {
+        Some(lock()?)
+    };
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, stop.clone()).context("cannot handle signals")?;
     }
 
-    let mut fans = Fans::open(&sensor::smc_dir()?, !cli.dry_run)?;
+    let mut fans = Fans::open(&sensor::smc_dir()?, mode)?;
     let interval = Duration::from_secs_f64(config.interval);
     let stale_after = Duration::from_secs_f64(config.stale_after);
     let mut sleep_clock = SleepClock::new();
     let mut failure: Option<String> = None;
     let mut traced: Option<Instant> = None;
+    let mut notified = false;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -126,6 +153,10 @@ fn run(cli: &Cli) -> Result<()> {
             control.update(now, demand)
         };
         fans.set(percent, now)?;
+        if mode == Mode::Control && !notified {
+            notify_ready();
+            notified = true;
+        }
 
         if (cli.trace || cli.dry_run) && traced.is_none_or(|t| now.duration_since(t) >= TRACE_EVERY)
         {
@@ -134,7 +165,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         std::thread::sleep(interval.saturating_sub(now.elapsed()));
     }
-    if !cli.dry_run {
+    if mode == Mode::Control {
         println!("Stopping; the SMC controls the fans again");
     }
     Ok(())
@@ -151,6 +182,30 @@ fn trace(curves: &[Curve], demand: f64, percent: f64, fans: &Fans) {
         line += &format!(" {} {rpm}/{}", f.name, f.target);
     }
     println!("{line}");
+}
+
+/// Tells systemd (`Type=notify`) that the daemon has opened its sensors and
+/// taken over the fans. No-op when `NOTIFY_SOCKET` is unset.
+fn notify_ready() {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return;
+    };
+    let sent = if let Some(abstract_name) = bytes.strip_prefix(b"@") {
+        SocketAddr::from_abstract_name(abstract_name)
+            .and_then(|addr| socket.send_to_addr(b"READY=1", &addr))
+    } else {
+        socket.send_to(b"READY=1", &path)
+    };
+    if let Err(err) = sent {
+        eprintln!("Warning: cannot notify systemd: {err}");
+    }
 }
 
 /// Holds the PID file locked so only one daemon drives the fans.

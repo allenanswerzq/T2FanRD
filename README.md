@@ -27,7 +27,12 @@ t2fanrd [--config /etc/t2fanrd.toml] [--trace] [--dry-run] [--list-sensors] [--f
 ```
 
 - `--list-sensors` prints every sensor a curve can use, as `chip:label`. The
-  T2 SMC's sensors are `smc:*`; the others come from hwmon (`coretemp:Package id 0`).
+  T2 SMC's sensors can be written as `smc:<key>` (for example `smc:Th1H`) on
+  both mainline `macsmc_hwmon` (Linux 7.3+) and legacy `applesmc`, or with
+  the full `macsmc_hwmon:<label>` name. Other sensors come from hwmon
+  (`coretemp:Package id 0`). On `macsmc_hwmon`, `t2fanrd` enables
+  `macsmc_hwmon.fan_control` if needed (or set `options macsmc_hwmon fan_control=1`
+  in `/etc/modprobe.d/`).
 - `--dry-run` computes the fan speeds and prints them every second without
   touching the fans, so it runs next to the daemon and without root.
 - `--trace` prints the same lines while it controls the fans.
