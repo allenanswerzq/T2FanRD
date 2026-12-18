@@ -1,5 +1,5 @@
 //! A curve: the hottest of its sensors, averaged over time, held up by
-//! hysteresis while it cools, and mapped linearly onto 0..100%.
+//! hysteresis while it cools, and mapped onto 0..100% with an optional exponent.
 
 use std::time::{Duration, Instant};
 
@@ -80,8 +80,12 @@ impl Curve {
         };
         self.average = Some((now, average));
         self.temp = hysteresis(self.temp, average, self.config.hysteresis);
-        let ratio = (self.temp - self.config.low) / (self.config.high - self.config.low);
-        self.percent = (ratio * 100.0).clamp(0.0, 100.0);
+        self.percent = map_percent(
+            self.temp,
+            self.config.low,
+            self.config.high,
+            self.config.exponent,
+        );
         Ok(self.percent)
     }
 
@@ -114,9 +118,14 @@ fn hysteresis(held: f64, measured: f64, down: f64) -> f64 {
     }
 }
 
+fn map_percent(temp: f64, low: f64, high: f64, exponent: f64) -> f64 {
+    let ratio = ((temp - low) / (high - low)).clamp(0.0, 1.0);
+    (ratio.powf(exponent) * 100.0).clamp(0.0, 100.0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::hysteresis;
+    use super::{hysteresis, map_percent};
 
     #[test]
     fn hysteresis_holds_then_follows_a_falling_temperature() {
@@ -128,5 +137,21 @@ mod tests {
         assert_eq!(t, 58.0);
         t = hysteresis(t, 59.0, 3.0);
         assert_eq!(t, 59.0);
+    }
+
+    #[test]
+    fn map_percent_shapes_curve_and_clamps_endpoints() {
+        assert_eq!(map_percent(50.0, 58.0, 70.0, 2.2), 0.0);
+        assert_eq!(map_percent(58.0, 58.0, 70.0, 2.2), 0.0);
+        assert_eq!(map_percent(70.0, 58.0, 70.0, 2.2), 100.0);
+        assert_eq!(map_percent(80.0, 58.0, 70.0, 2.2), 100.0);
+
+        assert!((map_percent(64.0, 58.0, 70.0, 1.0) - 50.0).abs() < 1e-9);
+        assert!((map_percent(64.0, 58.0, 70.0, 2.0) - 25.0).abs() < 1e-9);
+        assert!((map_percent(64.0, 58.0, 70.0, 2.2) - 0.5_f64.powf(2.2) * 100.0).abs() < 1e-9);
+        assert!(
+            map_percent(60.0, 58.0, 70.0, 2.2) < 2.0,
+            "just above low should stay nearly silent"
+        );
     }
 }

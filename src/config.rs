@@ -49,7 +49,8 @@ impl Default for OutputConfig {
 }
 
 /// One temperature source and the speed it asks for: 0% at `low` and below,
-/// 100% at `high` and above, a straight line between.
+/// 100% at `high` and above, shaped by `((temp - low) / (high - low))^exponent`
+/// between (linear when `exponent = 1.0`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurveConfig {
@@ -65,6 +66,10 @@ pub struct CurveConfig {
     /// Degrees a temperature must fall before the curve follows it down.
     #[serde(default)]
     pub hysteresis: f64,
+    /// Curve shape exponent: 1.0 is linear; > 1.0 stays quiet near `low` and
+    /// ramps sharply near `high`.
+    #[serde(default = "default_exponent")]
+    pub exponent: f64,
 }
 
 fn default_interval() -> f64 {
@@ -73,6 +78,10 @@ fn default_interval() -> f64 {
 
 fn default_stale_after() -> f64 {
     5.0
+}
+
+fn default_exponent() -> f64 {
+    1.0
 }
 
 impl Config {
@@ -107,7 +116,69 @@ impl Config {
                 "curve {}: average and hysteresis must not be negative",
                 c.name
             );
+            ensure!(
+                c.exponent.is_finite() && c.exponent > 0.0,
+                "curve {}: exponent must be finite and above 0",
+                c.name
+            );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    fn parse(toml_str: &str) -> anyhow::Result<Config> {
+        let config: Config = toml::from_str(toml_str)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn curve_exponent_defaults_to_linear() {
+        let cfg = parse(
+            r#"
+            [[curve]]
+            name = "cpu"
+            sensors = ["coretemp:Package id 0"]
+            low = 70.0
+            high = 95.0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.curves[0].exponent, 1.0);
+    }
+
+    #[test]
+    fn curve_exponent_accepts_positive_and_rejects_non_positive() {
+        let cfg = parse(
+            r#"
+            [[curve]]
+            name = "heatsink"
+            sensors = ["smc:Th2H"]
+            low = 58.0
+            high = 70.0
+            exponent = 2.2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.curves[0].exponent, 2.2);
+
+        for bad in ["0.0", "-1.5", "nan", "inf"] {
+            let err = parse(&format!(
+                r#"
+                [[curve]]
+                name = "heatsink"
+                sensors = ["smc:Th2H"]
+                low = 58.0
+                high = 70.0
+                exponent = {bad}
+                "#
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("exponent"), "unexpected error: {err}");
+        }
     }
 }

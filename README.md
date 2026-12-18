@@ -63,6 +63,7 @@ Each `[[curve]]` maps its hottest sensor from 0% of every fan's RPM range at
 | `low`, `high` | Degrees Celsius. |
 | `average` | Time constant in seconds of the moving average; 0 uses each reading. |
 | `hysteresis` | Degrees a temperature must fall before the curve follows it down. |
+| `exponent` | Curve shape exponent (default `1.0` linear; values above `1.0` stay quieter near `low` and ramp sharply near `high`). |
 
 ### NixOS
 Add this repo to your flake inputs, the module `<name-of-input>.nixosModules.t2fanrd`
