@@ -2,11 +2,15 @@
 //! sensors; a fan follows the hottest of its curves, speeds up at once and
 //! slows down gently. See README.md and t2fanrd.toml.
 
+mod api;
 mod config;
 mod control;
 mod curve;
+mod daemon;
 mod fan;
+mod file;
 mod sensor;
+mod socket;
 
 use std::{
     fs::File,
@@ -19,7 +23,7 @@ use std::{
             net::{SocketAddr, UnixDatagram},
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,25 +33,29 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::{
-    config::{Config, OutputConfig},
-    control::Control,
-    curve::Curve,
-    fan::{Fans, Mode},
+    config::Config,
+    daemon::Daemon,
+    fan::Mode,
+    socket::{Served, Server},
 };
 
+/// The config when there is none in the home.
+const SYSTEM_CONFIG: &str = "/etc/t2fanrd.toml";
 const PID_FILE: &str = "/run/t2fand.pid";
-const TRACE_EVERY: Duration = Duration::from_secs(1);
+/// How often the trace is printed and the socket's clients get the state.
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 #[command(version, about = "Fan daemon for T2 Macs and PCs")]
 struct Cli {
-    /// Config file.
-    #[arg(long, default_value = "/etc/t2fanrd.toml")]
-    config: PathBuf,
+    /// Config file [default: ~/.config/t2fanrd/config.toml if there is one,
+    /// else /etc/t2fanrd.toml].
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Compute and print fan speeds without touching the fans.
     #[arg(long)]
     dry_run: bool,
@@ -60,6 +68,24 @@ struct Cli {
     /// Hold every fan at full speed instead of following the curves.
     #[arg(long)]
     full_speed: bool,
+    /// The control socket: opened by the daemon, used by ctl. Overrides the
+    /// config's.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Watch or change the running daemon.
+    ///
+    /// Without a command, sends stdin to the daemon and prints what it sends:
+    /// its state every second and an answer to each command, as JSON lines.
+    Ctl {
+        /// One command, like '{"full_speed":true}'; prints only an error.
+        command: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -73,6 +99,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<()> {
+    if let Some(Action::Ctl { command }) = &cli.action {
+        let path = cli.socket.as_deref();
+        return ctl(
+            path.unwrap_or(Path::new(socket::DEFAULT_PATH)),
+            command.as_deref(),
+        );
+    }
     if cli.list_sensors {
         for (name, temp) in sensor::list()? {
             let temp = temp.map_or_else(|| "?".to_owned(), |t| format!("{t:.1} C"));
@@ -80,20 +113,22 @@ fn run(cli: &Cli) -> Result<()> {
         }
         return Ok(());
     }
+    drive(cli)
+}
 
-    let config = Config::load(&cli.config)?;
-    let need_curves = !cli.full_speed || cli.trace || cli.dry_run;
-    let mut curves = if need_curves {
-        config
-            .curves
-            .iter()
-            .map(Curve::open)
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let mut zones = zones(&config);
+fn ctl(path: &Path, command: Option<&str>) -> Result<()> {
+    match command {
+        Some(text) => {
+            let command = serde_json::from_str(text).context("not a command")?;
+            socket::send(path, &command)
+        }
+        None => socket::relay(path),
+    }
+}
 
+/// Runs the daemon until a signal stops it.
+fn drive(cli: &Cli) -> Result<()> {
+    let path = cli.config.clone().unwrap_or_else(default_config);
     let mode = if cli.dry_run {
         Mode::DryRun
     } else {
@@ -109,144 +144,97 @@ fn run(cli: &Cli) -> Result<()> {
         signal_hook::flag::register(signal, stop.clone()).context("cannot handle signals")?;
     }
 
-    let mut fans = match &config.pwm {
-        Some(pwm) => Fans::open_pwm(&sensor::chip_dir(&pwm.chip)?, pwm, mode)?,
-        None => Fans::open_smc(&sensor::smc_dir()?, mode)?,
-    };
-    let interval = Duration::from_secs_f64(config.interval);
-    let stale_after = Duration::from_secs_f64(config.stale_after);
-    let mut sleep_clock = SleepClock::new();
-    let mut failure: Option<String> = None;
-    let mut traced: Option<Instant> = None;
     let mut notified = false;
+    if mode == Mode::Control && !path.exists() {
+        println!(
+            "Waiting for {}; the firmware controls the fans",
+            path.display()
+        );
+        notify_ready();
+        notified = true;
+        while !stop.load(Ordering::Relaxed) && !path.exists() {
+            std::thread::sleep(REPORT_EVERY);
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut daemon = Daemon::open(path, mode, cli.full_speed)?;
+    let mut server = open_socket(cli, daemon.config(), mode)?;
+    let mut reported: Option<Instant> = None;
+    let mut news = false;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
-        if let Some(slept) = sleep_clock.slept() {
-            println!(
-                "Woke up after {}s of sleep; taking the fans back",
-                slept.as_secs()
-            );
-            curves.iter_mut().for_each(Curve::reset);
-            zones.iter_mut().for_each(|z| z.control.reset());
-            fans.reclaim()?;
-        }
-
-        // What each curve asks for; None when a sensor of it failed.
-        let mut failed = None;
-        let mut wanted = Vec::with_capacity(curves.len());
-        for curve in &mut curves {
-            wanted.push(match curve.update(now, stale_after) {
-                Ok(percent) => Some(percent),
-                Err(err) => {
-                    failed = failed.or(Some(err));
-                    None
-                }
-            });
-        }
-        if let Some(err) = &failed {
-            if failure.as_ref() != Some(err) {
-                eprintln!("Sensor failed, its fans at full speed: {err}");
-            }
-        } else if failure.is_some() {
-            println!("Sensors work again");
-        }
-        failure = failed;
-
-        let percents: Vec<f64> = if cli.full_speed {
-            vec![100.0; zones.len()]
-        } else {
-            zones.iter_mut().map(|z| z.update(now, &wanted)).collect()
-        };
-        fans.set(&percents, now)?;
+        daemon.update(now)?;
         if mode == Mode::Control && !notified {
             notify_ready();
             notified = true;
         }
 
-        if (cli.trace || cli.dry_run) && traced.is_none_or(|t| now.duration_since(t) >= TRACE_EVERY)
-        {
-            traced = Some(now);
-            trace(&curves, &zones, &percents, &fans);
+        let due = reported.is_none_or(|t| now.duration_since(t) >= REPORT_EVERY);
+        if due {
+            reported = Some(now);
+            if cli.trace || cli.dry_run {
+                daemon.trace();
+            }
         }
-        std::thread::sleep(interval.saturating_sub(now.elapsed()));
+        if let Some(server) = server.as_mut().filter(|s| s.has_clients() && (due || news)) {
+            server.publish(daemon.state());
+        }
+
+        let interval = Duration::from_secs_f64(daemon.config().interval);
+        let served = server
+            .as_mut()
+            .map(|s| s.serve(now + interval, &mut |command| daemon.apply(command)));
+        match served {
+            Some(Ok(served)) => news = served == Served::News,
+            Some(Err(err)) => {
+                eprintln!("Closing the control socket: {err:#}");
+                server = None;
+            }
+            None => std::thread::sleep(interval.saturating_sub(now.elapsed())),
+        }
     }
+    daemon.save();
     if mode == Mode::Control {
         println!("Stopping; the firmware controls the fans again");
     }
     Ok(())
 }
 
-/// Fans that move together: the curves they follow, by index, and the speed
-/// those lead to.
-struct Zone {
-    curves: Vec<usize>,
-    control: Control,
-    /// The hottest curve's speed, for the trace.
-    demand: f64,
+/// The user's own config, else the system's.
+fn default_config() -> PathBuf {
+    let folder = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
+        || std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")),
+        |folder| Some(PathBuf::from(folder)),
+    );
+    folder
+        .map(|folder| folder.join("t2fanrd/config.toml"))
+        .filter(|config| config.exists())
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG))
 }
 
-impl Zone {
-    fn new(curves: Vec<usize>, output: OutputConfig) -> Self {
-        Self {
-            curves,
-            control: Control::new(output),
-            demand: 0.0,
-        }
-    }
-
-    /// The speed in percent, from what each curve asks for. A failed curve
-    /// means full speed.
-    fn update(&mut self, now: Instant, wanted: &[Option<f64>]) -> f64 {
-        let hottest = self
-            .curves
-            .iter()
-            .try_fold(0.0_f64, |hottest, &i| Some(hottest.max(wanted[i]?)));
-        if let Some(demand) = hottest {
-            self.demand = demand;
-            self.control.update(now, demand)
-        } else {
-            self.demand = 100.0;
-            self.control.hold(now, 100.0);
-            100.0
-        }
-    }
-}
-
-/// One zone with every curve for a T2's fans, and one for each fan of a PC.
-fn zones(config: &Config) -> Vec<Zone> {
-    let all = 0..config.curves.len();
-    let followed: Vec<Vec<usize>> = match &config.pwm {
-        None => vec![all.collect()],
-        Some(pwm) => pwm
-            .fans
-            .iter()
-            .map(|fan| {
-                all.clone()
-                    .filter(|&i| fan.curves.contains(&config.curves[i].name))
-                    .collect()
-            })
-            .collect(),
+/// Opens the socket the config or the command line asks for. A daemon that
+/// drives fans goes on without it.
+fn open_socket(cli: &Cli, config: &Config, mode: Mode) -> Result<Option<Server>> {
+    let configured = config.socket.as_ref().filter(|_| mode == Mode::Control);
+    let Some(path) = cli
+        .socket
+        .as_deref()
+        .or(configured.map(|s| s.path.as_path()))
+    else {
+        return Ok(None);
     };
-    followed
-        .into_iter()
-        .map(|curves| Zone::new(curves, config.output))
-        .collect()
-}
-
-fn trace(curves: &[Curve], zones: &[Zone], percents: &[f64], fans: &Fans) {
-    let mut line = String::new();
-    for c in curves {
-        line += &format!("{} {:.1}C {:3.0}%  ", c.name(), c.temp, c.percent);
-    }
-    for (i, (zone, percent)) in zones.iter().zip(percents).enumerate() {
-        line += &format!("| want {:3.0}% set {percent:5.1}% |", zone.demand);
-        for f in fans.fans.iter().filter(|f| f.zone == i) {
-            let rpm = f.rpm().map_or_else(|| "?".to_owned(), |r| r.to_string());
-            line += &format!(" {} {rpm}/{} ", f.name, f.target);
+    let group = configured.and_then(|s| s.group.as_deref());
+    match Server::bind(path, group) {
+        Ok(server) => Ok(Some(server)),
+        Err(err) if mode == Mode::Control => {
+            eprintln!("Warning: no control socket: {err:#}");
+            Ok(None)
         }
+        Err(err) => Err(err),
     }
-    println!("{line}");
 }
 
 /// Tells systemd (`Type=notify`) that the daemon has opened its sensors and
@@ -292,36 +280,4 @@ fn lock() -> Result<File> {
     file.set_len(0)?;
     write!(file, "{}", std::process::id())?;
     Ok(file)
-}
-
-/// Notices system sleep: the boot clock counts it and the monotonic clock
-/// doesn't, so their difference grows by the time slept.
-struct SleepClock {
-    gap: Duration,
-}
-
-impl SleepClock {
-    fn new() -> Self {
-        Self { gap: Self::gap() }
-    }
-
-    fn gap() -> Duration {
-        let read = |clock| {
-            let mut ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: ts is a valid timespec for the call to fill in.
-            unsafe { libc::clock_gettime(clock, &raw mut ts) };
-            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-        };
-        read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
-    }
-
-    fn slept(&mut self) -> Option<Duration> {
-        let gap = Self::gap();
-        let slept = gap.saturating_sub(self.gap);
-        self.gap = gap;
-        (slept >= Duration::from_secs(1)).then_some(slept)
-    }
 }

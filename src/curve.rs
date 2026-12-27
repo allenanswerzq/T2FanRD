@@ -5,7 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::{config::CurveConfig, sensor::Sensor};
+use crate::{
+    api::{CurveNumbers, CurveState, SensorState},
+    config::CurveConfig,
+    sensor::Sensor,
+};
 
 pub struct Curve {
     config: CurveConfig,
@@ -15,6 +19,20 @@ pub struct Curve {
     /// The temperature after hysteresis, which the curve maps.
     pub temp: f64,
     pub percent: f64,
+    /// Why the last update failed.
+    error: Option<String>,
+}
+
+impl From<&CurveConfig> for CurveNumbers {
+    fn from(config: &CurveConfig) -> Self {
+        Self {
+            low: config.low,
+            high: config.high,
+            average: config.average,
+            hysteresis: config.hysteresis,
+            exponent: config.exponent,
+        }
+    }
 }
 
 struct Input {
@@ -42,6 +60,7 @@ impl Curve {
             average: None,
             temp: f64::NAN,
             percent: 0.0,
+            error: None,
         })
     }
 
@@ -49,10 +68,41 @@ impl Curve {
         &self.config.name
     }
 
+    /// Takes new numbers for the same sensors, and goes on from the
+    /// temperature it has.
+    pub fn retune(&mut self, config: &CurveConfig) {
+        self.config = config.clone();
+    }
+
+    pub fn state(&self, default: CurveNumbers) -> CurveState {
+        CurveState {
+            name: self.config.name.clone(),
+            sensors: self
+                .inputs
+                .iter()
+                .map(|input| SensorState {
+                    name: input.sensor.name.clone(),
+                    temp: input.last.map(|(_, temp)| temp),
+                })
+                .collect(),
+            temp: Some(self.temp).filter(|t| t.is_finite()),
+            percent: self.percent,
+            now: CurveNumbers::from(&self.config),
+            default,
+            error: self.error.clone(),
+        }
+    }
+
     /// Reads the sensors and returns the speed this curve asks for. A sensor
     /// without a good reading for `stale_after` fails the curve: a failed
     /// reading is never a temperature.
     pub fn update(&mut self, now: Instant, stale_after: Duration) -> Result<f64, String> {
+        let result = self.follow(now, stale_after);
+        self.error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn follow(&mut self, now: Instant, stale_after: Duration) -> Result<f64, String> {
         let mut hottest = f64::MIN;
         for input in &mut self.inputs {
             match input.sensor.read() {

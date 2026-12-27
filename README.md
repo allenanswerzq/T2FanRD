@@ -24,7 +24,8 @@ each fan has its own list. The control model follows
 ## Usage
 
 ```
-t2fanrd [--config /etc/t2fanrd.toml] [--trace] [--dry-run] [--list-sensors] [--full-speed]
+t2fanrd [--config FILE] [--trace] [--dry-run] [--list-sensors] [--full-speed]
+t2fanrd ctl [COMMAND]
 ```
 
 - `--list-sensors` prints every sensor a curve can use, as `chip:label`. The
@@ -35,16 +36,26 @@ t2fanrd [--config /etc/t2fanrd.toml] [--trace] [--dry-run] [--list-sensors] [--f
   `macsmc_hwmon.fan_control` if needed (or set `options macsmc_hwmon fan_control=1`
   in `/etc/modprobe.d/`).
 - `--dry-run` computes the fan speeds and prints them every second without
-  touching the fans, so it runs next to the daemon and without root.
+  touching the fans or the config file, so it runs next to the daemon and
+  without root.
 - `--trace` prints the same lines while it controls the fans.
 - `--full-speed` holds every fan at its maximum (`max` on a PC) instead of
   following the curves, and takes the fans back after sleep like the curves
   do.
+- `ctl` watches and changes the running daemon; see
+  [Control socket](#control-socket).
 
 ## Configuration
 
-`/etc/t2fanrd.toml`; [t2fanrd.toml](t2fanrd.toml) is the config for the
-13-inch 2020 MacBook Pro.
+The config is `~/.config/t2fanrd/config.toml`, or `/etc/t2fanrd.toml` when that
+isn't there. A service runs as root, so name the file in your home:
+`t2fanrd --config /home/you/.config/t2fanrd/config.toml`. The daemon waits for
+a missing one and leaves the fans to the firmware meanwhile.
+[t2fanrd.toml](t2fanrd.toml) is the config for the 13-inch 2020 MacBook Pro.
+
+An edit takes effect within a second. A file with a mistake is refused, with its
+line in the log and in the state on the control socket, and the fans go on as
+before. Only `[socket]` needs a restart.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -66,6 +77,23 @@ Each `[[curve]]` maps its hottest sensor from 0% of a fan's range at `low` to
 | `average` | Time constant in seconds of the moving average; 0 uses each reading. |
 | `hysteresis` | Degrees a temperature must fall before the curve follows it down. |
 | `exponent` | Curve shape exponent (default `1.0` linear; values above `1.0` stay quieter near `low` and ramp sharply near `high`). |
+
+### Macs
+
+A Mac's fans turn between the speeds the SMC gives them. A `[[fan]]` sets
+others, within those:
+
+```toml
+[[fan]]
+name = "fan1"
+min = 1600.0
+max = 5000.0
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | `fan1`, `fan2` and so on. |
+| `min`, `max` | RPM at 0% and at 100% of the curves. |
 
 ### PCs
 
@@ -91,6 +119,38 @@ curves = ["cpu", "vrm"]
 | `pwm.fan.channel` | | The N of `pwmN` and `fanN_input`. |
 | `pwm.fan.min`, `pwm.fan.max` | `0`, `100` | Percent of full power at 0% and at 100% of the curves. |
 | `pwm.fan.curves` | | Names of the curves the fan follows. |
+
+### Control socket
+
+With a `[socket]` section the daemon opens a local socket, so a program can show
+the fans and change them while the daemon runs.
+[Fanview](https://github.com/allenanswerzq/fanview) is one.
+
+```toml
+[socket]
+group = "wheel"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `socket.path` | `/run/t2fanrd.sock` | Where the socket is. `--socket` overrides it, and opens one with `--dry-run` too. |
+| `socket.group` | | The group whose members may use it. Without one only root may. |
+
+A change over the socket is saved in the config file: only its numbers are
+written, and the comments stay. It works even if the file can't be written, but
+then lasts only until the daemon stops, and the state says so.
+
+`t2fanrd ctl` joins stdin and stdout to the socket, also through SSH. The daemon
+sends its state every second and answers each command with `{"done":true}` or
+`{"error":"..."}`, one JSON object per line. `t2fanrd ctl COMMAND` sends one
+command and prints only an error.
+
+| Command | Meaning |
+|---|---|
+| `{"fan":{"name":"case","min":25,"max":80}}` | The fan's speeds at 0% and at 100% of its curves: percent of full power on a PC, RPM on a Mac. |
+| `{"curve":{"name":"cpu","low":80,"exponent":1.5}}` | Any of the curve's `low`, `high`, `average`, `hysteresis` and `exponent`; the others stay. |
+| `{"reset_fan":"case"}`, `{"reset_curve":"cpu"}` | Back to what the config file said when the daemon started or when it was last edited by hand. |
+| `{"full_speed":true}` | Every fan at its maximum, until it is turned off or the daemon stops. |
 
 ### NixOS
 Add this repo to your flake inputs, the module `<name-of-input>.nixosModules.t2fanrd`

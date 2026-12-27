@@ -1,12 +1,17 @@
 //! The config file: how often to update, how the fans move, and the curves
 //! that turn temperatures into fan speed.
 
-use std::path::Path;
+use std::path::PathBuf;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+use crate::socket;
+
+/// The temperatures a curve may use, in degrees Celsius.
+const TEMPS: std::ops::RangeInclusive<f64> = 0.0..=150.0;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Seconds between updates.
@@ -20,12 +25,37 @@ pub struct Config {
     pub output: OutputConfig,
     #[serde(rename = "curve")]
     pub curves: Vec<CurveConfig>,
+    /// How fast a Mac's fans turn, where that isn't what the SMC says.
+    #[serde(default, rename = "fan")]
+    pub fans: Vec<FanConfig>,
     /// A PC's fans. Without it, the T2's fans all follow every curve.
     pub pwm: Option<PwmConfig>,
+    /// Lets programs watch and change the fans. Without it there is no socket.
+    pub socket: Option<SocketConfig>,
+}
+
+/// The control socket for `t2fanrd ctl` and programs like Fanview.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocketConfig {
+    #[serde(default = "default_socket")]
+    pub path: PathBuf,
+    /// The group whose members may use it, next to root.
+    pub group: Option<String>,
+}
+
+/// The speeds of a Mac's fan at 0% and at 100% of the curves, in RPM.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanConfig {
+    /// The SMC's name for it, like fan1.
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
 }
 
 /// Fans on a PC mainboard, driven through a hwmon chip's pwmN files.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PwmConfig {
     /// The chip's hwmon name, like nct6687.
@@ -39,7 +69,7 @@ pub struct PwmConfig {
 }
 
 /// One fan header: it follows the hottest of its own curves.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PwmFanConfig {
     pub name: String,
@@ -56,7 +86,7 @@ pub struct PwmFanConfig {
 
 /// How the fan speed follows the hottest curve, in percent of each fan's
 /// RPM range. Same model as fan2go's `direct` control algorithm.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// Low-pass time constant in seconds; 0 follows the curves directly.
@@ -83,7 +113,7 @@ impl Default for OutputConfig {
 /// One temperature source and the speed it asks for: 0% at `low` and below,
 /// 100% at `high` and above, shaped by `((temp - low) / (high - low))^exponent`
 /// between (linear when `exponent = 1.0`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurveConfig {
     pub name: String,
@@ -102,6 +132,30 @@ pub struct CurveConfig {
     /// ramps sharply near `high`.
     #[serde(default = "default_exponent")]
     pub exponent: f64,
+}
+
+impl CurveConfig {
+    pub fn check(&self) -> Result<()> {
+        let name = &self.name;
+        ensure!(!self.sensors.is_empty(), "curve {name} has no sensors");
+        ensure!(
+            TEMPS.contains(&self.low) && self.low < self.high && TEMPS.contains(&self.high),
+            "curve {name}: need {} <= low < high <= {}",
+            TEMPS.start(),
+            TEMPS.end()
+        );
+        ensure!(
+            [self.average, self.hysteresis]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0),
+            "curve {name}: average and hysteresis must not be negative"
+        );
+        ensure!(
+            self.exponent.is_finite() && self.exponent > 0.0,
+            "curve {name}: exponent must be finite and above 0"
+        );
+        Ok(())
+    }
 }
 
 fn default_interval() -> f64 {
@@ -124,21 +178,29 @@ fn default_max() -> f64 {
     100.0
 }
 
+fn default_socket() -> PathBuf {
+    PathBuf::from(socket::DEFAULT_PATH)
+}
+
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let config: Self =
-            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text).map_err(|err| {
+            let before = err.span().and_then(|at| text.get(..at.start));
+            let line = before.unwrap_or_default().matches('\n').count() + 1;
+            anyhow!("line {line}: {}", err.message())
+        })?;
         config.validate()?;
         Ok(config)
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.interval > 0.0, "interval must be above 0");
         ensure!(
-            self.stale_after >= self.interval,
-            "stale_after must be at least interval"
+            0.0 < self.interval && self.interval <= 60.0,
+            "interval must be above 0 and at most 60 seconds"
+        );
+        ensure!(
+            self.interval <= self.stale_after && self.stale_after <= 3600.0,
+            "stale_after must be at least interval and at most an hour"
         );
         let o = self.output;
         ensure!(
@@ -148,18 +210,23 @@ impl Config {
             "output values must not be negative"
         );
         ensure!(!self.curves.is_empty(), "add at least one [[curve]]");
-        for c in &self.curves {
-            ensure!(!c.sensors.is_empty(), "curve {} has no sensors", c.name);
-            ensure!(c.low < c.high, "curve {}: low must be below high", c.name);
+        for (i, curve) in self.curves.iter().enumerate() {
+            curve.check()?;
             ensure!(
-                c.average >= 0.0 && c.hysteresis >= 0.0,
-                "curve {}: average and hysteresis must not be negative",
-                c.name
+                self.curves[..i].iter().all(|c| c.name != curve.name),
+                "two curves are named {}",
+                curve.name
+            );
+        }
+        for (i, fan) in self.fans.iter().enumerate() {
+            ensure!(
+                self.pwm.is_none(),
+                "[[fan]] is for a Mac; a PC has [[pwm.fan]]"
             );
             ensure!(
-                c.exponent.is_finite() && c.exponent > 0.0,
-                "curve {}: exponent must be finite and above 0",
-                c.name
+                self.fans[..i].iter().all(|f| f.name != fan.name),
+                "two fans are named {}",
+                fan.name
             );
         }
         if let Some(pwm) = &self.pwm {
@@ -188,6 +255,11 @@ impl Config {
                 f.channel
             );
             ensure!(
+                pwm.fans[..i].iter().all(|o| o.name != f.name),
+                "two fans are named {}",
+                f.name
+            );
+            ensure!(
                 0.0 <= f.min && f.min < f.max && f.max <= 100.0,
                 "fan {}: need 0 <= min < max <= 100",
                 f.name
@@ -209,15 +281,9 @@ impl Config {
 mod tests {
     use super::Config;
 
-    fn parse(toml_str: &str) -> anyhow::Result<Config> {
-        let config: Config = toml::from_str(toml_str)?;
-        config.validate()?;
-        Ok(config)
-    }
-
     #[test]
     fn curve_exponent_defaults_to_linear() {
-        let cfg = parse(
+        let cfg = Config::parse(
             r#"
             [[curve]]
             name = "cpu"
@@ -232,7 +298,7 @@ mod tests {
 
     #[test]
     fn curve_exponent_accepts_positive_and_rejects_non_positive() {
-        let cfg = parse(
+        let cfg = Config::parse(
             r#"
             [[curve]]
             name = "heatsink"
@@ -246,7 +312,7 @@ mod tests {
         assert_eq!(cfg.curves[0].exponent, 2.2);
 
         for bad in ["0.0", "-1.5", "nan", "inf"] {
-            let err = parse(&format!(
+            let err = Config::parse(&format!(
                 r#"
                 [[curve]]
                 name = "heatsink"
@@ -265,7 +331,7 @@ mod tests {
     }
 
     fn parse_fan(fan: &str) -> anyhow::Result<Config> {
-        parse(&format!(
+        Config::parse(&format!(
             r#"
             [[curve]]
             name = "cpu"
@@ -280,6 +346,12 @@ mod tests {
             {fan}
             "#
         ))
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let err = Config::parse("interval = 0.5\ncolour = 'red'\n").unwrap_err();
+        assert!(err.to_string().starts_with("line 2: "), "{err}");
     }
 
     #[test]
