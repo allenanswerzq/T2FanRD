@@ -1,8 +1,9 @@
-//! The T2's fans. Supports both mainline `macsmc_hwmon` (Linux 7.3+, which
-//! writes RPMs in `min..=max` to `fanN_target` and `0` to return a fan to SMC
-//! auto control) and legacy `applesmc` (`fanN_manual` + `fanN_output`). The
-//! SMC takes the fans back after sleep, so the daemon checks that it still has
-//! them and reclaims them.
+//! The fans. On a T2 Mac, mainline `macsmc_hwmon` (Linux 7.3+, which writes
+//! RPMs in `min..=max` to `fanN_target` and `0` to return a fan to SMC auto
+//! control) and legacy `applesmc` (`fanN_manual` + `fanN_output`). On a PC, a
+//! hwmon chip's `pwmN` and `pwmN_enable`. The SMC or the BIOS takes the fans
+//! back after sleep, so the daemon checks that it still has them and
+//! reclaims them.
 
 use std::{
     path::{Path, PathBuf},
@@ -11,9 +12,18 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 
+use crate::config::PwmConfig;
+
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 const STALL_AFTER: Duration = Duration::from_secs(10);
+/// Drivers read their chip about once a second, so a speed file may still
+/// show the old speed this long after a write.
+const SETTLE: Duration = Duration::from_secs(2);
 const MACSMC_FAN_CONTROL: &str = "/sys/module/macsmc_hwmon/parameters/fan_control";
+/// The nct6687 driver's watchdog: seconds until it gives the fans back.
+const PWM_WATCHDOG: &str = "fan_control_watchdog";
+/// Full power in a `pwmN` file.
+const PWM_MAX: f64 = 255.0;
 
 /// Whether [`Fans`] drives the hardware or only computes targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,83 +38,137 @@ enum Backend {
     AppleSmc,
     /// Mainline `macsmc_hwmon`: `fanN_target` (RPM in min..=max, or 0 for auto).
     MacSmcHwmon,
+    /// A PC's hwmon chip: `pwmN` (0..=255) and `pwmN_enable` (1 is manual, 2
+    /// is the BIOS's own curve).
+    Pwm,
+}
+
+impl Backend {
+    /// The file that takes a fan's speed.
+    fn speed(self) -> &'static str {
+        match self {
+            Self::AppleSmc => "_output",
+            Self::MacSmcHwmon => "_target",
+            Self::Pwm => "",
+        }
+    }
+
+    /// The file and value that take a fan over. On `macsmc_hwmon`, writing 0
+    /// clears the driver's cached manual_enabled flag, so the next speed
+    /// enables manual mode in the SMC again (its resume hook skips FS!-based
+    /// Macs).
+    fn take(self) -> (&'static str, u32) {
+        match self {
+            Self::AppleSmc => ("_manual", 1),
+            Self::MacSmcHwmon => ("_target", 0),
+            Self::Pwm => ("_enable", 1),
+        }
+    }
+
+    /// The file and value that hand a fan back.
+    fn release(self) -> (&'static str, u32) {
+        match self {
+            Self::AppleSmc => ("_manual", 0),
+            Self::MacSmcHwmon => ("_target", 0),
+            Self::Pwm => ("_enable", 2),
+        }
+    }
 }
 
 pub struct Fan {
     pub name: String,
-    base: PathBuf,
+    /// Which of the speeds given to [`Fans::set`] this fan gets.
+    pub zone: usize,
+    dir: PathBuf,
+    /// The prefix of its control files: `fanN` on a Mac, `pwmN` on a PC.
+    control: String,
+    rpm_file: PathBuf,
+    /// The range of `target`: RPM on a Mac, 0..=255 on a PC.
     min: u32,
     max: u32,
     pub target: u32,
     written: Option<u32>,
+    written_at: Option<Instant>,
     slow_since: Option<Instant>,
     stall_reported: bool,
 }
 
 impl Fan {
+    fn new(dir: &Path, name: &str, zone: usize, control: String, rpm: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            zone,
+            dir: dir.to_owned(),
+            control,
+            rpm_file: dir.join(rpm),
+            min: 0,
+            max: 0,
+            target: 0,
+            written: None,
+            written_at: None,
+            slow_since: None,
+            stall_reported: false,
+        }
+    }
+
     fn path(&self, suffix: &str) -> PathBuf {
-        self.base.with_file_name(format!("{}{suffix}", self.name))
+        self.dir.join(format!("{}{suffix}", self.control))
     }
 
     fn read(&self, suffix: &str) -> Result<u32> {
-        let path = self.path(suffix);
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?
-            .trim()
-            .parse()
-            .with_context(|| format!("{} is not a number", path.display()))
+        read_number(&self.path(suffix))
     }
 
-    fn write(&self, suffix: &str, value: u32) -> Result<()> {
-        let path = self.path(suffix);
-        std::fs::write(&path, value.to_string())
-            .with_context(|| format!("cannot write {}", path.display()))
+    fn write(&self, (suffix, value): (&str, u32)) -> Result<()> {
+        write_number(&self.path(suffix), value)
     }
 
     /// The speed the fan reports.
     pub fn rpm(&self) -> Option<u32> {
-        self.read("_input").ok()
+        read_number(&self.rpm_file).ok()
     }
 
-    fn rpm_for(&self, percent: f64) -> u32 {
+    fn target_for(&self, percent: f64) -> u32 {
         let percent = percent.clamp(0.0, 100.0);
-        let rpm = self.min + (f64::from(self.max - self.min) * percent / 100.0).round() as u32;
-        rpm.clamp(self.min, self.max)
+        let target = self.min + (f64::from(self.max - self.min) * percent / 100.0).round() as u32;
+        target.clamp(self.min, self.max)
     }
 
-    /// Takes the fan back if the SMC or anyone else changed it, and warns
-    /// once about a fan that doesn't turn.
+    /// Takes the fan back if the SMC, the BIOS, or anyone else changed it, and
+    /// warns once about a fan that doesn't turn.
     fn check(&mut self, backend: Backend, now: Instant) -> Result<()> {
-        match backend {
-            Backend::AppleSmc => {
-                if self.read("_manual")? != 1 {
-                    eprintln!("{}: the SMC has the fan, taking it back", self.name);
-                    self.write("_manual", 1)?;
-                    self.written = None;
-                } else if self.written.is_some() && self.read("_output").ok() != self.written {
-                    eprintln!(
-                        "{}: target speed changed elsewhere, setting it again",
-                        self.name
-                    );
-                    self.written = None;
-                }
-            }
-            Backend::MacSmcHwmon => {
-                if self.written.is_some() && self.read("_target").ok() != self.written {
-                    eprintln!(
-                        "{}: target speed changed elsewhere, taking it back",
-                        self.name
-                    );
-                    // Clearing macsmc_hwmon's cached manual_enabled flag forces
-                    // the next target write to re-enable manual mode in the SMC.
-                    self.write("_target", 0)?;
-                    self.written = None;
-                }
-            }
+        let taken = match backend {
+            Backend::AppleSmc => self.read("_manual")? != 1,
+            Backend::Pwm => self.read("_enable")? != 1,
+            Backend::MacSmcHwmon => false,
+        };
+        let settled = self
+            .written_at
+            .is_none_or(|at| now.duration_since(at) >= SETTLE);
+        let moved =
+            settled && self.written.is_some() && self.read(backend.speed()).ok() != self.written;
+        if taken {
+            eprintln!("{}: the firmware has the fan, taking it back", self.name);
+        } else if moved {
+            eprintln!(
+                "{}: target speed changed elsewhere, setting it again",
+                self.name
+            );
+        }
+        if taken || (moved && backend == Backend::MacSmcHwmon) {
+            self.write(backend.take())?;
+        }
+        if taken || moved {
+            self.written = None;
         }
 
         let rpm = self.rpm().unwrap_or(0);
-        if rpm >= self.min / 2 {
+        let turning = match backend {
+            Backend::AppleSmc | Backend::MacSmcHwmon => rpm >= self.min / 2,
+            // A PC fan has no known RPM range, and may rest at 0.
+            Backend::Pwm => rpm > 0 || self.target == 0,
+        };
+        if turning {
             self.slow_since = None;
             self.stall_reported = false;
         } else if !self.stall_reported
@@ -121,42 +185,61 @@ impl Fan {
     }
 }
 
+/// The driver's own watchdog: unless the daemon renews it in time, the driver
+/// gives the fans back to the BIOS. Covers a daemon that was killed or hangs.
+struct Lease {
+    file: PathBuf,
+    seconds: u32,
+    renewed: Instant,
+}
+
+impl Lease {
+    fn start(file: PathBuf, seconds: u32) -> Result<Self> {
+        write_number(&file, seconds)?;
+        Ok(Self {
+            file,
+            seconds,
+            renewed: Instant::now(),
+        })
+    }
+
+    fn renew(&mut self, now: Instant) -> Result<()> {
+        if now.duration_since(self.renewed) >= Duration::from_secs(u64::from(self.seconds)) / 4 {
+            write_number(&self.file, self.seconds)?;
+            self.renewed = now;
+        }
+        Ok(())
+    }
+}
+
 pub struct Fans {
     pub fans: Vec<Fan>,
     backend: Backend,
     mode: Mode,
+    lease: Option<Lease>,
     /// The SMC reports a new manual state with a delay, so the first check
     /// after taking the fans waits a full `CHECK_EVERY`.
     checked: Instant,
 }
 
 impl Fans {
-    /// Finds the fans in the SMC directory; in [`Mode::Control`], takes them over.
-    pub fn open(smc: &Path, mode: Mode) -> Result<Self> {
-        Self::open_with_param(smc, mode, Path::new(MACSMC_FAN_CONTROL))
+    /// Finds the fans in the SMC directory, all in zone 0; in
+    /// [`Mode::Control`], takes them over.
+    pub fn open_smc(smc: &Path, mode: Mode) -> Result<Self> {
+        Self::open_smc_with_param(smc, mode, Path::new(MACSMC_FAN_CONTROL))
     }
 
-    fn open_with_param(smc: &Path, mode: Mode, fan_control: &Path) -> Result<Self> {
+    fn open_smc_with_param(smc: &Path, mode: Mode, fan_control: &Path) -> Result<Self> {
         let mut fans = Vec::new();
         for entry in std::fs::read_dir(smc)? {
             let file = entry?.file_name();
-            let Some(name) = file
-                .to_str()
-                .and_then(|n| n.strip_suffix("_input"))
-                .filter(|n| n.starts_with("fan"))
-            else {
+            let Some(input) = file.to_str().filter(|n| n.starts_with("fan")) else {
                 continue;
             };
-            let mut fan = Fan {
-                base: smc.join(name),
-                name: name.to_owned(),
-                min: 0,
-                max: 0,
-                target: 0,
-                written: None,
-                slow_since: None,
-                stall_reported: false,
+            let Some(name) = input.strip_suffix("_input") else {
+                continue;
             };
+            let mut fan = Fan::new(smc, name, 0, name.to_owned(), input);
             fan.min = fan.read("_min")?;
             fan.max = fan.read("_max")?;
             ensure!(
@@ -174,29 +257,74 @@ impl Fans {
 
         if mode == Mode::Control && backend == Backend::MacSmcHwmon {
             enable_macsmc_fan_control(fan_control)?;
-            // Reset any stale manual_enabled state in macsmc_hwmon and verify
-            // that fanN_target accepts writes before entering the control loop.
-            for fan in &fans {
-                fan.write("_target", 0)?;
+        }
+        Self::take_over(fans, backend, mode, None)
+    }
+
+    /// The PC fans of the config, each in a zone of its own, in its order; in
+    /// [`Mode::Control`], takes them over.
+    pub fn open_pwm(chip: &Path, config: &PwmConfig, mode: Mode) -> Result<Self> {
+        let mut fans = Vec::new();
+        for (zone, c) in config.fans.iter().enumerate() {
+            let mut fan = Fan::new(
+                chip,
+                &c.name,
+                zone,
+                format!("pwm{}", c.channel),
+                &format!("fan{}_input", c.channel),
+            );
+            fan.min = (c.min / 100.0 * PWM_MAX).round() as u32;
+            fan.max = (c.max / 100.0 * PWM_MAX).round() as u32;
+            for suffix in ["", "_enable"] {
+                fan.read(suffix)
+                    .with_context(|| format!("fan {}: channel {}", c.name, c.channel))?;
             }
+            fans.push(fan);
         }
 
+        let watchdog = chip.join(PWM_WATCHDOG);
+        let lease = if mode == Mode::DryRun {
+            None
+        } else if watchdog.exists() {
+            Some(Lease::start(watchdog, config.lease)?)
+        } else {
+            eprintln!(
+                "Warning: {} has no {PWM_WATCHDOG}; if t2fanrd is killed, the fans keep their speed",
+                config.chip
+            );
+            None
+        };
+        Self::take_over(fans, Backend::Pwm, mode, lease)
+    }
+
+    fn take_over(
+        fans: Vec<Fan>,
+        backend: Backend,
+        mode: Mode,
+        lease: Option<Lease>,
+    ) -> Result<Self> {
+        // Before the first write, so an error hands back what was taken.
         let fans = Self {
             fans,
             backend,
             mode,
+            lease,
             checked: Instant::now(),
         };
-        if mode == Mode::Control && backend == Backend::AppleSmc {
+        if mode == Mode::Control {
             for fan in &fans.fans {
-                fan.write("_manual", 1)?;
+                fan.write(backend.take())?;
             }
         }
         Ok(fans)
     }
 
-    /// Sets every fan to `percent` of its own RPM range, writing only changes.
-    pub fn set(&mut self, percent: f64, now: Instant) -> Result<()> {
+    /// Sets every fan to its zone's percent of its own range, writing only
+    /// changes.
+    pub fn set(&mut self, percents: &[f64], now: Instant) -> Result<()> {
+        if let Some(lease) = &mut self.lease {
+            lease.renew(now)?;
+        }
         let check = self.mode == Mode::Control
             && self
                 .checked
@@ -205,12 +333,8 @@ impl Fans {
         if check {
             self.checked = now;
         }
-        let target_suffix = match self.backend {
-            Backend::AppleSmc => "_output",
-            Backend::MacSmcHwmon => "_target",
-        };
         for fan in &mut self.fans {
-            fan.target = fan.rpm_for(percent);
+            fan.target = fan.target_for(percents[fan.zone]);
             if self.mode == Mode::DryRun {
                 continue;
             }
@@ -218,8 +342,9 @@ impl Fans {
                 fan.check(self.backend, now)?;
             }
             if fan.written != Some(fan.target) {
-                fan.write(target_suffix, fan.target)?;
+                fan.write((self.backend.speed(), fan.target))?;
                 fan.written = Some(fan.target);
+                fan.written_at = Some(now);
             }
         }
         Ok(())
@@ -230,13 +355,7 @@ impl Fans {
         self.checked = Instant::now();
         if self.mode == Mode::Control {
             for fan in &mut self.fans {
-                match self.backend {
-                    Backend::AppleSmc => fan.write("_manual", 1)?,
-                    // Writing 0 clears macsmc_hwmon's cached manual_enabled
-                    // flag so the following set() re-enables manual mode in
-                    // the SMC (macsmc_hwmon's resume hook skips FS!-based Macs).
-                    Backend::MacSmcHwmon => fan.write("_target", 0)?,
-                }
+                fan.write(self.backend.take())?;
                 fan.written = None;
             }
         }
@@ -245,20 +364,39 @@ impl Fans {
 }
 
 impl Drop for Fans {
-    /// Hands the fans back to the SMC on a normal stop, an error or a panic.
+    /// Hands the fans back to the firmware on a normal stop, an error or a
+    /// panic.
     fn drop(&mut self) {
-        if self.mode == Mode::Control {
-            let suffix = match self.backend {
-                Backend::AppleSmc => "_manual",
-                Backend::MacSmcHwmon => "_target",
-            };
-            for fan in &self.fans {
-                if let Err(err) = fan.write(suffix, 0) {
-                    eprintln!("{}: {err:#}", fan.name);
-                }
+        if self.mode == Mode::DryRun {
+            return;
+        }
+        let mut released = true;
+        for fan in &self.fans {
+            if let Err(err) = fan.write(self.backend.release()) {
+                eprintln!("{}: {err:#}", fan.name);
+                released = false;
+            }
+        }
+        // A fan that didn't go back leaves the watchdog on, to try again.
+        if let Some(lease) = self.lease.as_ref().filter(|_| released) {
+            if let Err(err) = write_number(&lease.file, 0) {
+                eprintln!("{err:#}");
             }
         }
     }
+}
+
+fn read_number(path: &Path) -> Result<u32> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .trim()
+        .parse()
+        .with_context(|| format!("{} is not a number", path.display()))
+}
+
+fn write_number(path: &Path, value: u32) -> Result<()> {
+    std::fs::write(path, value.to_string())
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn detect_backend(smc: &Path, first: &Fan) -> Result<Backend> {
@@ -304,6 +442,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::config::PwmFanConfig;
 
     struct TempDir(PathBuf);
 
@@ -346,7 +485,7 @@ mod tests {
 
         {
             let mut fans =
-                Fans::open_with_param(&dir, Mode::Control, &param).expect("open macsmc fans");
+                Fans::open_smc_with_param(&dir, Mode::Control, &param).expect("open macsmc fans");
             let t0 = Instant::now();
             assert_eq!(fs::read_to_string(&param).expect("read param"), "1");
             assert_eq!(
@@ -354,7 +493,7 @@ mod tests {
                 "0"
             );
 
-            fans.set(100.0, t0).expect("set full speed");
+            fans.set(&[100.0], t0).expect("set full speed");
             assert_eq!(
                 fs::read_to_string(dir.join("fan1_target")).expect("read target"),
                 "6336"
@@ -362,7 +501,7 @@ mod tests {
 
             // Simulate the SMC changing the target while the daemon runs.
             fs::write(dir.join("fan1_target"), "1800").expect("simulate smc");
-            fans.set(100.0, t0 + CHECK_EVERY)
+            fans.set(&[100.0], t0 + CHECK_EVERY)
                 .expect("reclaim after drift");
             assert_eq!(
                 fs::read_to_string(dir.join("fan1_target")).expect("read target"),
@@ -374,7 +513,7 @@ mod tests {
                 fs::read_to_string(dir.join("fan1_target")).expect("read target"),
                 "0"
             );
-            fans.set(50.0, t0 + CHECK_EVERY + Duration::from_secs(1))
+            fans.set(&[50.0], t0 + CHECK_EVERY + Duration::from_secs(1))
                 .expect("set 50%");
             assert_eq!(
                 fs::read_to_string(dir.join("fan1_target")).expect("read target"),
@@ -399,8 +538,9 @@ mod tests {
 
         let t0 = Instant::now();
         {
-            let mut fans = Fans::open_with_param(&dir, Mode::DryRun, &param).expect("open dry run");
-            fans.set(100.0, t0).expect("dry run set");
+            let mut fans =
+                Fans::open_smc_with_param(&dir, Mode::DryRun, &param).expect("open dry run");
+            fans.set(&[100.0], t0).expect("dry run set");
             fans.reclaim().expect("dry run reclaim");
         }
         assert_eq!(fs::read_to_string(&param).expect("read param"), "N\n");
@@ -408,6 +548,82 @@ mod tests {
             fs::read_to_string(dir.join("fan1_target")).expect("read target"),
             "2000\n"
         );
+    }
+
+    fn read(dir: &Path, file: &str) -> String {
+        fs::read_to_string(dir.join(file)).expect("read test file")
+    }
+
+    fn pwm_chip(root: &TempDir) -> (PathBuf, PwmConfig) {
+        let dir = root.path().join("hwmon8");
+        fs::create_dir_all(&dir).expect("create hwmon8");
+        for (file, value) in [
+            ("fan1_input", "1000"),
+            ("pwm1", "76"),
+            ("pwm1_enable", "2"),
+            ("fan3_input", "5900"),
+            ("pwm3", "113"),
+            ("pwm3_enable", "2"),
+            (PWM_WATCHDOG, "0"),
+        ] {
+            fs::write(dir.join(file), value).expect("write test file");
+        }
+        let fan = |name: &str, channel, min, max| PwmFanConfig {
+            name: name.to_owned(),
+            channel,
+            min,
+            max,
+            curves: Vec::new(),
+        };
+        let config = PwmConfig {
+            chip: "nct6687".to_owned(),
+            lease: 20,
+            fans: vec![fan("cpu", 1, 20.0, 100.0), fan("small", 3, 0.0, 60.0)],
+        };
+        (dir, config)
+    }
+
+    #[test]
+    fn pwm_drives_each_fan_by_its_zone_and_gives_them_back() {
+        let root = TempDir::new("pwm");
+        let (dir, config) = pwm_chip(&root);
+        {
+            let mut fans = Fans::open_pwm(&dir, &config, Mode::Control).expect("open pwm fans");
+            assert_eq!(read(&dir, PWM_WATCHDOG), "20");
+            assert_eq!(read(&dir, "pwm1_enable"), "1");
+
+            let t0 = Instant::now();
+            fans.set(&[0.0, 100.0], t0).expect("set");
+            assert_eq!(read(&dir, "pwm1"), "51");
+            assert_eq!(read(&dir, "pwm3"), "153");
+
+            // The watchdog ran out while the daemon hung.
+            fs::write(dir.join("pwm1_enable"), "2").expect("simulate the BIOS");
+            fs::write(dir.join("pwm1"), "76").expect("simulate the BIOS");
+            fs::write(dir.join(PWM_WATCHDOG), "0").expect("simulate the BIOS");
+            fans.set(&[0.0, 100.0], t0 + CHECK_EVERY + Duration::from_secs(1))
+                .expect("take the fan back");
+            assert_eq!(read(&dir, "pwm1_enable"), "1");
+            assert_eq!(read(&dir, "pwm1"), "51");
+            assert_eq!(read(&dir, PWM_WATCHDOG), "20");
+        }
+        assert_eq!(read(&dir, "pwm1_enable"), "2");
+        assert_eq!(read(&dir, "pwm3_enable"), "2");
+        assert_eq!(read(&dir, PWM_WATCHDOG), "0");
+    }
+
+    #[test]
+    fn pwm_dry_run_writes_nothing() {
+        let root = TempDir::new("pwm-dry");
+        let (dir, config) = pwm_chip(&root);
+        let mut fans = Fans::open_pwm(&dir, &config, Mode::DryRun).expect("open dry run");
+        fans.set(&[50.0, 50.0], Instant::now())
+            .expect("dry run set");
+        assert_eq!(fans.fans[0].target, 153);
+        drop(fans);
+        assert_eq!(read(&dir, "pwm1"), "76");
+        assert_eq!(read(&dir, "pwm1_enable"), "2");
+        assert_eq!(read(&dir, PWM_WATCHDOG), "0");
     }
 
     #[test]
@@ -423,12 +639,12 @@ mod tests {
         let t0 = Instant::now();
         {
             let mut fans =
-                Fans::open_with_param(&dir, Mode::Control, &param).expect("open applesmc");
+                Fans::open_smc_with_param(&dir, Mode::Control, &param).expect("open applesmc");
             assert_eq!(
                 fs::read_to_string(dir.join("fan1_manual")).expect("read manual"),
                 "1"
             );
-            fans.set(100.0, t0).expect("set full speed");
+            fans.set(&[100.0], t0).expect("set full speed");
             assert_eq!(
                 fs::read_to_string(dir.join("fan1_output")).expect("read output"),
                 "6336"

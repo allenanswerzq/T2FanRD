@@ -7,12 +7,12 @@
 
   outputs = { self, nixpkgs }:
     let
-      system = "x86_64-linux"; # As this is for T2 Macs, only x86_64 needed.
+      system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
     in {
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "t2fanrd";
-        version = "0.4.0";
+        version = "0.5.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
       };

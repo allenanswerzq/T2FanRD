@@ -20,6 +20,38 @@ pub struct Config {
     pub output: OutputConfig,
     #[serde(rename = "curve")]
     pub curves: Vec<CurveConfig>,
+    /// A PC's fans. Without it, the T2's fans all follow every curve.
+    pub pwm: Option<PwmConfig>,
+}
+
+/// Fans on a PC mainboard, driven through a hwmon chip's pwmN files.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PwmConfig {
+    /// The chip's hwmon name, like nct6687.
+    pub chip: String,
+    /// Seconds after which the driver gives the fans back to the BIOS when
+    /// the daemon stops answering, if the driver has a watchdog.
+    #[serde(default = "default_lease")]
+    pub lease: u32,
+    #[serde(rename = "fan")]
+    pub fans: Vec<PwmFanConfig>,
+}
+
+/// One fan header: it follows the hottest of its own curves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PwmFanConfig {
+    pub name: String,
+    /// The N of pwmN and fanN_input.
+    pub channel: u8,
+    /// Percent of full power at 0% and at 100% of the curves.
+    #[serde(default)]
+    pub min: f64,
+    #[serde(default = "default_max")]
+    pub max: f64,
+    /// Names of the curves it follows.
+    pub curves: Vec<String>,
 }
 
 /// How the fan speed follows the hottest curve, in percent of each fan's
@@ -84,6 +116,14 @@ fn default_exponent() -> f64 {
     1.0
 }
 
+fn default_lease() -> u32 {
+    15
+}
+
+fn default_max() -> f64 {
+    100.0
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -121,6 +161,45 @@ impl Config {
                 "curve {}: exponent must be finite and above 0",
                 c.name
             );
+        }
+        if let Some(pwm) = &self.pwm {
+            self.validate_pwm(pwm)?;
+        }
+        Ok(())
+    }
+
+    fn validate_pwm(&self, pwm: &PwmConfig) -> Result<()> {
+        ensure!(!pwm.fans.is_empty(), "add at least one [[pwm.fan]]");
+        // The range the nct6687 driver's watchdog takes.
+        ensure!(
+            (1..=300).contains(&pwm.lease),
+            "pwm.lease must be 1 to 300 seconds"
+        );
+        ensure!(
+            f64::from(pwm.lease) >= self.interval * 4.0,
+            "pwm.lease must be at least 4 intervals"
+        );
+        for (i, f) in pwm.fans.iter().enumerate() {
+            ensure!(f.channel >= 1, "fan {}: channels start at 1", f.name);
+            ensure!(
+                pwm.fans[..i].iter().all(|o| o.channel != f.channel),
+                "fan {}: channel {} is already used",
+                f.name,
+                f.channel
+            );
+            ensure!(
+                0.0 <= f.min && f.min < f.max && f.max <= 100.0,
+                "fan {}: need 0 <= min < max <= 100",
+                f.name
+            );
+            ensure!(!f.curves.is_empty(), "fan {} follows no curve", f.name);
+            for name in &f.curves {
+                ensure!(
+                    self.curves.iter().any(|c| c.name == *name),
+                    "fan {}: no curve named {name}",
+                    f.name
+                );
+            }
         }
         Ok(())
     }
@@ -178,7 +257,54 @@ mod tests {
                 "#
             ))
             .unwrap_err();
-            assert!(err.to_string().contains("exponent"), "unexpected error: {err}");
+            assert!(
+                err.to_string().contains("exponent"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    fn parse_fan(fan: &str) -> anyhow::Result<Config> {
+        parse(&format!(
+            r#"
+            [[curve]]
+            name = "cpu"
+            sensors = ["k10temp:Tccd1"]
+            low = 65.0
+            high = 90.0
+
+            [pwm]
+            chip = "nct6687"
+
+            [[pwm.fan]]
+            {fan}
+            "#
+        ))
+    }
+
+    #[test]
+    fn pwm_fan_follows_named_curves() {
+        let cfg = parse_fan("name = 'cpu'\nchannel = 1\nmin = 22\ncurves = ['cpu']").unwrap();
+        let pwm = cfg.pwm.unwrap();
+        assert_eq!(pwm.lease, 15);
+        assert_eq!((pwm.fans[0].min, pwm.fans[0].max), (22.0, 100.0));
+    }
+
+    #[test]
+    fn pwm_fan_rejects_unknown_curves_and_bad_ranges() {
+        for (fan, want) in [
+            ("channel = 1\ncurves = ['gpu']", "no curve named gpu"),
+            ("channel = 1\ncurves = []", "follows no curve"),
+            ("channel = 0\ncurves = ['cpu']", "start at 1"),
+            (
+                "channel = 1\nmin = 60\nmax = 40\ncurves = ['cpu']",
+                "min < max",
+            ),
+        ] {
+            let err = parse_fan(&format!("name = 'a'\n{fan}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "expected {want:?}, got: {err}");
         }
     }
 }

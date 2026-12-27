@@ -3,9 +3,10 @@
 A fork of [GnomedDev/t2fanrd](https://github.com/GnomedDev/t2fanrd), which is
 archived.
 
-Fan daemon for T2 Macs. It keeps the Mac cool by watching several
-temperatures, not just the CPU: each curve looks at the hottest of its
-sensors, and the fans follow the hottest curve. The control model follows
+Fan daemon for T2 Macs and PCs. It watches several temperatures: each curve
+looks at the hottest of its sensors, and a fan follows the hottest of its
+curves. On a T2 Mac the fans move together and follow every curve; on a PC
+each fan has its own list. The control model follows
 [fan2go](https://github.com/markusressel/fan2go):
 
 - Each curve averages its sensor over its own time span, so a short CPU spike
@@ -15,7 +16,7 @@ sensors, and the fans follow the hottest curve. The control model follows
 - A sensor without a good reading for `stale_after` seconds sends the fans to
   full speed.
 - After sleep, or when anything else changes the fans, the daemon takes them
-  back. On exit, and on errors, it hands them back to the SMC.
+  back. On exit, and on errors, it hands them back to the SMC or the BIOS.
 
 ## Compilation
 `cargo build --release`
@@ -36,8 +37,9 @@ t2fanrd [--config /etc/t2fanrd.toml] [--trace] [--dry-run] [--list-sensors] [--f
 - `--dry-run` computes the fan speeds and prints them every second without
   touching the fans, so it runs next to the daemon and without root.
 - `--trace` prints the same lines while it controls the fans.
-- `--full-speed` holds every fan at its maximum instead of following the
-  curves, and takes the fans back after sleep like the curves do.
+- `--full-speed` holds every fan at its maximum (`max` on a PC) instead of
+  following the curves, and takes the fans back after sleep like the curves
+  do.
 
 ## Configuration
 
@@ -53,8 +55,8 @@ t2fanrd [--config /etc/t2fanrd.toml] [--trace] [--dry-run] [--list-sensors] [--f
 | `output.ramp_up` | `0` | Percent per second the fans may speed up; 0 is at once. |
 | `output.ramp_down` | `3` | Percent per second the fans may slow down; 0 is at once. |
 
-Each `[[curve]]` maps its hottest sensor from 0% of every fan's RPM range at
-`low` to 100% at `high`:
+Each `[[curve]]` maps its hottest sensor from 0% of a fan's range at `low` to
+100% at `high`:
 
 | Key | Meaning |
 |---|---|
@@ -64,6 +66,31 @@ Each `[[curve]]` maps its hottest sensor from 0% of every fan's RPM range at
 | `average` | Time constant in seconds of the moving average; 0 uses each reading. |
 | `hysteresis` | Degrees a temperature must fall before the curve follows it down. |
 | `exponent` | Curve shape exponent (default `1.0` linear; values above `1.0` stay quieter near `low` and ramp sharply near `high`). |
+
+### PCs
+
+With a `[pwm]` section the daemon drives a PC's fans through the `pwmN` files
+of the mainboard's hwmon chip, and gives them back with `pwmN_enable = 2`:
+
+```toml
+[pwm]
+chip = "nct6687"
+
+[[pwm.fan]]
+name = "cpu"
+channel = 1
+min = 22.0
+curves = ["cpu", "vrm"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `pwm.chip` | | The chip's hwmon name. |
+| `pwm.lease` | `15` | Seconds until the driver gives the fans back to the BIOS when the daemon was killed or hangs. Needs a driver with `fan_control_watchdog`, like [nct6687d](https://github.com/Fred78290/nct6687d); without one the daemon warns at the start. |
+| `pwm.fan.name` | | Shown in `--trace` and in errors. |
+| `pwm.fan.channel` | | The N of `pwmN` and `fanN_input`. |
+| `pwm.fan.min`, `pwm.fan.max` | `0`, `100` | Percent of full power at 0% and at 100% of the curves. |
+| `pwm.fan.curves` | | Names of the curves the fan follows. |
 
 ### NixOS
 Add this repo to your flake inputs, the module `<name-of-input>.nixosModules.t2fanrd`

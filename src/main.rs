@@ -1,6 +1,6 @@
-//! Fan daemon for T2 Macs. Each curve watches the hottest of its sensors;
-//! the fans follow the hottest curve, speed up at once and slow down
-//! gently. See README.md and t2fanrd.toml.
+//! Fan daemon for T2 Macs and PCs. Each curve watches the hottest of its
+//! sensors; a fan follows the hottest of its curves, speeds up at once and
+//! slows down gently. See README.md and t2fanrd.toml.
 
 mod config;
 mod control;
@@ -33,7 +33,7 @@ use clap::Parser;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::{
-    config::Config,
+    config::{Config, OutputConfig},
     control::Control,
     curve::Curve,
     fan::{Fans, Mode},
@@ -43,7 +43,7 @@ const PID_FILE: &str = "/run/t2fand.pid";
 const TRACE_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
-#[command(version, about = "Fan daemon for T2 Macs")]
+#[command(version, about = "Fan daemon for T2 Macs and PCs")]
 struct Cli {
     /// Config file.
     #[arg(long, default_value = "/etc/t2fanrd.toml")]
@@ -92,7 +92,7 @@ fn run(cli: &Cli) -> Result<()> {
     } else {
         Vec::new()
     };
-    let mut control = Control::new(config.output);
+    let mut zones = zones(&config);
 
     let mode = if cli.dry_run {
         Mode::DryRun
@@ -109,7 +109,10 @@ fn run(cli: &Cli) -> Result<()> {
         signal_hook::flag::register(signal, stop.clone()).context("cannot handle signals")?;
     }
 
-    let mut fans = Fans::open(&sensor::smc_dir()?, mode)?;
+    let mut fans = match &config.pwm {
+        Some(pwm) => Fans::open_pwm(&sensor::chip_dir(&pwm.chip)?, pwm, mode)?,
+        None => Fans::open_smc(&sensor::smc_dir()?, mode)?,
+    };
     let interval = Duration::from_secs_f64(config.interval);
     let stale_after = Duration::from_secs_f64(config.stale_after);
     let mut sleep_clock = SleepClock::new();
@@ -125,34 +128,37 @@ fn run(cli: &Cli) -> Result<()> {
                 slept.as_secs()
             );
             curves.iter_mut().for_each(Curve::reset);
-            control.reset();
+            zones.iter_mut().for_each(|z| z.control.reset());
             fans.reclaim()?;
         }
 
-        let mut demand = 0.0_f64;
+        // What each curve asks for; None when a sensor of it failed.
         let mut failed = None;
+        let mut wanted = Vec::with_capacity(curves.len());
         for curve in &mut curves {
-            match curve.update(now, stale_after) {
-                Ok(percent) => demand = demand.max(percent),
-                Err(err) => failed = failed.or(Some(err)),
-            }
+            wanted.push(match curve.update(now, stale_after) {
+                Ok(percent) => Some(percent),
+                Err(err) => {
+                    failed = failed.or(Some(err));
+                    None
+                }
+            });
         }
-        let percent = if cli.full_speed {
-            100.0
-        } else if let Some(err) = failed {
-            if failure.as_ref() != Some(&err) {
-                eprintln!("Sensor failed, fans at full speed: {err}");
+        if let Some(err) = &failed {
+            if failure.as_ref() != Some(err) {
+                eprintln!("Sensor failed, its fans at full speed: {err}");
             }
-            failure = Some(err);
-            control.hold(now, 100.0);
-            100.0
+        } else if failure.is_some() {
+            println!("Sensors work again");
+        }
+        failure = failed;
+
+        let percents: Vec<f64> = if cli.full_speed {
+            vec![100.0; zones.len()]
         } else {
-            if failure.take().is_some() {
-                println!("Sensors work again");
-            }
-            control.update(now, demand)
+            zones.iter_mut().map(|z| z.update(now, &wanted)).collect()
         };
-        fans.set(percent, now)?;
+        fans.set(&percents, now)?;
         if mode == Mode::Control && !notified {
             notify_ready();
             notified = true;
@@ -161,25 +167,84 @@ fn run(cli: &Cli) -> Result<()> {
         if (cli.trace || cli.dry_run) && traced.is_none_or(|t| now.duration_since(t) >= TRACE_EVERY)
         {
             traced = Some(now);
-            trace(&curves, demand, percent, &fans);
+            trace(&curves, &zones, &percents, &fans);
         }
         std::thread::sleep(interval.saturating_sub(now.elapsed()));
     }
     if mode == Mode::Control {
-        println!("Stopping; the SMC controls the fans again");
+        println!("Stopping; the firmware controls the fans again");
     }
     Ok(())
 }
 
-fn trace(curves: &[Curve], demand: f64, percent: f64, fans: &Fans) {
+/// Fans that move together: the curves they follow, by index, and the speed
+/// those lead to.
+struct Zone {
+    curves: Vec<usize>,
+    control: Control,
+    /// The hottest curve's speed, for the trace.
+    demand: f64,
+}
+
+impl Zone {
+    fn new(curves: Vec<usize>, output: OutputConfig) -> Self {
+        Self {
+            curves,
+            control: Control::new(output),
+            demand: 0.0,
+        }
+    }
+
+    /// The speed in percent, from what each curve asks for. A failed curve
+    /// means full speed.
+    fn update(&mut self, now: Instant, wanted: &[Option<f64>]) -> f64 {
+        let hottest = self
+            .curves
+            .iter()
+            .try_fold(0.0_f64, |hottest, &i| Some(hottest.max(wanted[i]?)));
+        if let Some(demand) = hottest {
+            self.demand = demand;
+            self.control.update(now, demand)
+        } else {
+            self.demand = 100.0;
+            self.control.hold(now, 100.0);
+            100.0
+        }
+    }
+}
+
+/// One zone with every curve for a T2's fans, and one for each fan of a PC.
+fn zones(config: &Config) -> Vec<Zone> {
+    let all = 0..config.curves.len();
+    let followed: Vec<Vec<usize>> = match &config.pwm {
+        None => vec![all.collect()],
+        Some(pwm) => pwm
+            .fans
+            .iter()
+            .map(|fan| {
+                all.clone()
+                    .filter(|&i| fan.curves.contains(&config.curves[i].name))
+                    .collect()
+            })
+            .collect(),
+    };
+    followed
+        .into_iter()
+        .map(|curves| Zone::new(curves, config.output))
+        .collect()
+}
+
+fn trace(curves: &[Curve], zones: &[Zone], percents: &[f64], fans: &Fans) {
     let mut line = String::new();
     for c in curves {
         line += &format!("{} {:.1}C {:3.0}%  ", c.name(), c.temp, c.percent);
     }
-    line += &format!("| want {demand:3.0}% set {percent:5.1}% |");
-    for f in &fans.fans {
-        let rpm = f.rpm().map_or_else(|| "?".to_owned(), |r| r.to_string());
-        line += &format!(" {} {rpm}/{}", f.name, f.target);
+    for (i, (zone, percent)) in zones.iter().zip(percents).enumerate() {
+        line += &format!("| want {:3.0}% set {percent:5.1}% |", zone.demand);
+        for f in fans.fans.iter().filter(|f| f.zone == i) {
+            let rpm = f.rpm().map_or_else(|| "?".to_owned(), |r| r.to_string());
+            line += &format!(" {} {rpm}/{} ", f.name, f.target);
+        }
     }
     println!("{line}");
 }

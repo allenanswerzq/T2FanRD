@@ -83,6 +83,15 @@ pub fn smc_dir() -> Result<PathBuf> {
     find_smc_dir(Path::new(ACPI_DEVICES), Path::new(HWMON_CLASS))
 }
 
+/// The directory of the hwmon chip with this name.
+pub fn chip_dir(chip: &str) -> Result<PathBuf> {
+    hwmon_chips(Path::new(HWMON_CLASS))?
+        .into_iter()
+        .find(|(name, _)| name == chip)
+        .map(|(_, dir)| dir)
+        .with_context(|| format!("no hwmon chip {chip}; is its driver loaded?"))
+}
+
 fn find_smc_dir(acpi_devices: &Path, hwmon_root: &Path) -> Result<PathBuf> {
     let macsmc = hwmon_chips(hwmon_root).ok().and_then(|found| {
         found
