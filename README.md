@@ -16,10 +16,14 @@ each fan has its own list. The control model follows
 - A sensor without a good reading for `stale_after` seconds sends the fans to
   full speed.
 - After sleep, or when anything else changes the fans, the daemon takes them
-  back. On exit, and on errors, it hands them back to the SMC or the BIOS.
+  back. On exit, and on errors, it hands them back to the SMC, the BIOS or the
+  graphics card.
 
 ## Compilation
 `cargo build --release`
+
+It needs glibc for NVIDIA graphics cards: a static musl build cannot load the
+library of their driver, and works for everything else.
 
 ## Usage
 
@@ -32,7 +36,8 @@ t2fanrd ctl [COMMAND]
   T2 SMC's sensors can be written as `smc:<key>` (for example `smc:Th1H`) on
   both mainline `macsmc_hwmon` (Linux 7.3+) and legacy `applesmc`, or with
   the full `macsmc_hwmon:<label>` name. Other sensors come from hwmon
-  (`coretemp:Package id 0`). On `macsmc_hwmon`, `t2fanrd` enables
+  (`coretemp:Package id 0`), and NVIDIA's graphics cards are `nvidia:gpu0` and
+  so on. On `macsmc_hwmon`, `t2fanrd` enables
   `macsmc_hwmon.fan_control` if needed (or set `options macsmc_hwmon fan_control=1`
   in `/etc/modprobe.d/`).
 - `--dry-run` computes the fan speeds and prints them every second without
@@ -120,6 +125,41 @@ curves = ["cpu", "vrm"]
 | `pwm.fan.min`, `pwm.fan.max` | `0`, `100` | Percent of full power at 0% and at 100% of the curves. |
 | `pwm.fan.curves` | | Names of the curves the fan follows. |
 
+### NVIDIA graphics cards
+
+A `[[gpu]]` section drives the fans of a graphics card, all at the same speed, on
+a PC or a Mac:
+
+```toml
+[[curve]]
+name = "gpu"
+sensors = ["nvidia:gpu0"]
+low = 60.0
+high = 85.0
+
+[[gpu]]
+name = "gpu"
+curves = ["gpu"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `gpu.name` | | Shown in `--trace` and in errors. |
+| `gpu.card` | `0` | Which card, as `nvidia-smi` counts them. |
+| `gpu.min`, `gpu.max` | `0`, `100` | Percent of full power at 0% and at 100% of the curves. |
+| `gpu.curves` | | Names of the curves the fans follow. |
+
+The driver sets no speed below the card's lowest, usually 30%, so any speed under
+that becomes the lowest. Only the card itself can stop its fans: at 0 the daemon
+gives them back to it. With `min = 0` the card is in charge until a curve asks for
+more.
+
+The daemon uses the driver's library, `libnvidia-ml.so.1`. While that or the card
+is missing, the card runs its own fans, and the daemon tries again every 10
+seconds. The other fans go on, but one that follows the card's temperature turns
+at full speed, as with any sensor that fails. If the daemon is killed, the card's
+fans keep their last speed until it starts again.
+
 ### Control socket
 
 With a `[socket]` section the daemon opens a local socket, so a program can show
@@ -147,10 +187,13 @@ command and prints only an error.
 
 | Command | Meaning |
 |---|---|
-| `{"fan":{"name":"case","min":25,"max":80}}` | The fan's speeds at 0% and at 100% of its curves: percent of full power on a PC, RPM on a Mac. |
+| `{"fan":{"name":"case","min":25,"max":80}}` | The fan's speeds at 0% and at 100% of its curves: percent of full power on a PC and a graphics card, RPM on a Mac. |
 | `{"curve":{"name":"cpu","low":80,"exponent":1.5}}` | Any of the curve's `low`, `high`, `average`, `hysteresis` and `exponent`; the others stay. |
 | `{"reset_fan":"case"}`, `{"reset_curve":"cpu"}` | Back to what the config file said when the daemon started or when it was last edited by hand. |
 | `{"full_speed":true}` | Every fan at its maximum, until it is turned off or the daemon stops. |
+
+In the state, `lowest` is there for a graphics card's fans: the lowest speed they
+can be set to above 0.
 
 ### NixOS
 Add this repo to your flake inputs, the module `<name-of-input>.nixosModules.t2fanrd`

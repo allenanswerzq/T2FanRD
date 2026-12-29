@@ -105,7 +105,8 @@ fn as_owner<T>(path: &Path, run: impl FnOnce() -> Result<T>) -> Result<T> {
         return run();
     }
     let _root = Root;
-    // SAFETY: neither call has preconditions, and the daemon has one thread.
+    // SAFETY: neither call has preconditions. They change every thread, and only
+    // this one opens files.
     let became = unsafe { libc::setegid(owner.gid()) == 0 && libc::seteuid(owner.uid()) == 0 };
     ensure!(became, "cannot act as its owner");
     run()
@@ -146,30 +147,28 @@ fn edit(text: &str, parts: &BTreeSet<Part>, config: &Config) -> Result<String> {
                     put(table, "exponent", old.exponent, new.exponent);
                 }
             }
-            Part::Fan(name) if config.pwm.is_some() => {
-                let find = |config: &Config| {
-                    let fans = config.pwm.iter().flat_map(|pwm| &pwm.fans);
-                    fans.into_iter().find(|f| f.name == *name).cloned()
-                };
-                if let (Some(old), Some(new)) = (find(&old), find(config)) {
-                    let table = named(doc["pwm"].get_mut("fan"), name)?;
-                    put(table, "min", old.min, new.min);
-                    put(table, "max", old.max, new.max);
+            Part::Fan(name) => match (old.fan_range(name), config.fan_range(name)) {
+                (Some(old), Some(new)) => {
+                    let list = if config.cards.iter().any(|c| c.name == *name) {
+                        doc.get_mut("gpu")
+                    } else if config.pwm.is_some() {
+                        doc["pwm"].get_mut("fan")
+                    } else {
+                        doc.get_mut("fan")
+                    };
+                    let table = named(list, name)?;
+                    put(table, "min", old.0, new.0);
+                    put(table, "max", old.1, new.1);
                 }
-            }
-            Part::Fan(name) => {
-                let find = |config: &Config| config.fans.iter().find(|f| f.name == *name).cloned();
-                match (find(&old), find(config)) {
-                    (Some(old), Some(new)) => {
-                        let table = named(doc.get_mut("fan"), name)?;
-                        put(table, "min", old.min, new.min);
-                        put(table, "max", old.max, new.max);
+                // Only a Mac's fan is in the file because of its range alone.
+                (None, Some(_)) => {
+                    if let Some(new) = config.fans.iter().find(|f| f.name == *name) {
+                        add_fan(&mut doc, new)?;
                     }
-                    (None, Some(new)) => add_fan(&mut doc, &new)?,
-                    (Some(_), None) => remove_fan(&mut doc, name),
-                    (None, None) => {}
                 }
-            }
+                (Some(_), None) => remove_fan(&mut doc, name),
+                (None, None) => {}
+            },
         }
     }
     let new = doc.to_string();
@@ -272,6 +271,10 @@ name = "case"
 channel = 4
 min = 25.0 # 860 RPM
 curves = ["cpu", "ssd"]
+
+[[gpu]]
+name = "gpu" # both fans
+curves = ["cpu"]
 "#;
 
     const MAC: &str = r#"[[curve]]
@@ -300,13 +303,15 @@ group = "wheel"
         config.curves[0].low = 78.0;
         config.curves[0].exponent = 1.8;
         config.curves[1].exponent = 2.5;
-        config.pwm.as_mut().unwrap().fans[0].min = 30.0;
-        let parts = [curve("cpu"), curve("ssd"), fan("case")].into();
+        assert!(config.set_fan_range("case", 30.0, 100.0));
+        assert!(config.set_fan_range("gpu", 0.0, 80.0));
+        let parts = [curve("cpu"), curve("ssd"), fan("case"), fan("gpu")].into();
         let wanted = PC
             .replace("low = 80 #", "low = 78 #")
             .replace("high = 95.0\n", "high = 95.0\nexponent = 1.8\n")
             .replace("exponent = 2.0", "exponent = 2.5")
-            .replace("min = 25.0 #", "min = 30.0 #");
+            .replace("min = 25.0 #", "min = 30.0 #")
+            .replace("curves = [\"cpu\"]\n", "curves = [\"cpu\"]\nmax = 80.0\n");
         let edited = edit(PC, &parts, &config).unwrap();
         assert_eq!(edited, wanted);
         assert_eq!(Config::parse(&edited).unwrap(), config);

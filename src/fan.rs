@@ -1,9 +1,9 @@
 //! The fans. On a T2 Mac, mainline `macsmc_hwmon` (Linux 7.3+, which writes
 //! RPMs in `min..=max` to `fanN_target` and `0` to return a fan to SMC auto
 //! control) and legacy `applesmc` (`fanN_manual` + `fanN_output`). On a PC, a
-//! hwmon chip's `pwmN` and `pwmN_enable`. The SMC or the BIOS takes the fans
-//! back after sleep, so the daemon checks that it still has them and
-//! reclaims them.
+//! hwmon chip's `pwmN` and `pwmN_enable`. On an NVIDIA graphics card, its driver's
+//! library. The SMC, the BIOS or the card takes the fans back after sleep, so the
+//! daemon checks that it still has them and reclaims them.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,7 +14,8 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
     api::Unit,
-    config::{FanConfig, PwmConfig},
+    config::{CardConfig, FanConfig, PwmConfig},
+    nvidia::CardFans,
 };
 
 const CHECK_EVERY: Duration = Duration::from_secs(5);
@@ -27,6 +28,10 @@ const MACSMC_FAN_CONTROL: &str = "/sys/module/macsmc_hwmon/parameters/fan_contro
 const PWM_WATCHDOG: &str = "fan_control_watchdog";
 /// Full power in a `pwmN` file.
 const PWM_MAX: f64 = 255.0;
+const PERCENT: FanRange = FanRange {
+    min: 0.0,
+    max: 100.0,
+};
 
 /// The speeds of a fan at 0% and at 100% of its curves, in its own unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,64 +89,31 @@ impl Backend {
         }
     }
 
-    /// The unit of a fan's range.
-    fn unit(self) -> Unit {
+    /// The unit of a fan's range, and what one of it is in the speed file.
+    fn unit(self) -> (Unit, f64) {
         match self {
-            Self::AppleSmc | Self::MacSmcHwmon => Unit::Rpm,
-            Self::Pwm => Unit::Percent,
+            Self::AppleSmc | Self::MacSmcHwmon => (Unit::Rpm, 1.0),
+            Self::Pwm => (Unit::Percent, PWM_MAX / 100.0),
         }
     }
 }
 
-pub struct Fan {
-    pub name: String,
-    /// Which of the speeds given to [`Fans::set`] this fan gets.
-    pub zone: usize,
+/// What turns a fan.
+enum Driver {
+    Files(Files),
+    Card(CardFans),
+}
+
+/// A fan's files in a hwmon chip's directory.
+struct Files {
+    backend: Backend,
     dir: PathBuf,
     /// The prefix of its control files: `fanN` on a Mac, `pwmN` on a PC.
     control: String,
-    rpm_file: PathBuf,
-    /// The speeds it moves between, and how far they may be changed: RPM on a
-    /// Mac, percent of full power on a PC.
-    pub range: FanRange,
-    pub limits: FanRange,
-    /// What one unit of the range is in its speed file.
-    scale: f64,
-    /// What its speed file is set to: RPM on a Mac, 0..=255 on a PC.
-    pub target: u32,
-    written: Option<u32>,
-    written_at: Option<Instant>,
-    slow_since: Option<Instant>,
-    /// It should turn and hasn't for a while.
-    pub stuck: bool,
+    rpm: PathBuf,
 }
 
-impl Fan {
-    fn new(
-        dir: &Path,
-        name: &str,
-        zone: usize,
-        control: String,
-        rpm: &str,
-        range: FanRange,
-    ) -> Self {
-        Self {
-            name: name.to_owned(),
-            zone,
-            dir: dir.to_owned(),
-            control,
-            rpm_file: dir.join(rpm),
-            range,
-            limits: range,
-            scale: 1.0,
-            target: 0,
-            written: None,
-            written_at: None,
-            slow_since: None,
-            stuck: false,
-        }
-    }
-
+impl Files {
     fn path(&self, suffix: &str) -> PathBuf {
         self.dir.join(format!("{}{suffix}", self.control))
     }
@@ -153,10 +125,78 @@ impl Fan {
     fn write(&self, (suffix, value): (&str, u32)) -> Result<()> {
         write_number(&self.path(suffix), value)
     }
+}
+
+pub struct Fan {
+    pub name: String,
+    /// Which of the speeds given to [`Fans::set`] this fan gets.
+    pub zone: usize,
+    driver: Driver,
+    /// The speeds it moves between, and how far they may be changed: RPM on a
+    /// Mac, percent of full power on a PC and a graphics card.
+    pub range: FanRange,
+    pub limits: FanRange,
+    /// What it is set to: RPM on a Mac, 0..=255 on a PC, percent on a graphics
+    /// card.
+    pub target: u32,
+    written: Option<u32>,
+    written_at: Option<Instant>,
+    slow_since: Option<Instant>,
+    /// It should turn and hasn't for a while.
+    pub stuck: bool,
+    /// Why a graphics card doesn't take its speed.
+    trouble: Option<String>,
+}
+
+impl Fan {
+    fn new(name: &str, zone: usize, driver: Driver, range: FanRange, limits: FanRange) -> Self {
+        Self {
+            name: name.to_owned(),
+            zone,
+            driver,
+            range,
+            limits,
+            target: 0,
+            written: None,
+            written_at: None,
+            slow_since: None,
+            stuck: false,
+            trouble: None,
+        }
+    }
 
     /// The speed the fan reports.
     pub fn rpm(&self) -> Option<u32> {
-        read_number(&self.rpm_file).ok()
+        match &self.driver {
+            Driver::Files(files) => read_number(&files.rpm).ok(),
+            Driver::Card(card) => card.rpm(),
+        }
+    }
+
+    /// The unit of its range.
+    pub fn unit(&self) -> Unit {
+        match &self.driver {
+            Driver::Files(files) => files.backend.unit().0,
+            Driver::Card(_) => Unit::Percent,
+        }
+    }
+
+    /// The lowest speed a graphics card's fans can be set to. At 0 the card runs
+    /// them itself.
+    pub fn lowest(&self) -> Option<f64> {
+        match &self.driver {
+            Driver::Files(_) => None,
+            Driver::Card(card) => Some(card.lowest().into()),
+        }
+    }
+
+    /// Whether both are the same piece of hardware.
+    fn is_same(&self, other: &Self) -> bool {
+        match (&self.driver, &other.driver) {
+            (Driver::Files(a), Driver::Files(b)) => a.path("") == b.path(""),
+            (Driver::Card(a), Driver::Card(b)) => a.is_same(b),
+            _ => false,
+        }
     }
 
     /// Changes the speeds it moves between.
@@ -176,22 +216,73 @@ impl Fan {
     fn target_for(&self, percent: f64) -> u32 {
         let FanRange { min, max } = self.range;
         let speed = min + (max - min) * percent.clamp(0.0, 100.0) / 100.0;
-        (speed * self.scale).round() as u32
+        let scale = match &self.driver {
+            Driver::Files(files) => files.backend.unit().1,
+            Driver::Card(_) => 1.0,
+        };
+        (speed * scale).round() as u32
+    }
+
+    /// Takes the fan over from the firmware. A graphics card gives it up with the
+    /// first speed it gets.
+    fn take(&mut self) -> Result<()> {
+        self.written = None;
+        match &self.driver {
+            Driver::Files(files) => files.write(files.backend.take()),
+            Driver::Card(_) => Ok(()),
+        }
+    }
+
+    /// Hands the fan back.
+    fn release(&mut self) -> Result<()> {
+        match &mut self.driver {
+            Driver::Files(files) => files.write(files.backend.release()),
+            Driver::Card(card) => card.stop(),
+        }
+    }
+
+    /// Moves the fan to its target, and now and then checks on it.
+    fn drive(&mut self, check: bool, now: Instant) -> Result<()> {
+        if check {
+            self.check(now)?;
+        }
+        if self.written != Some(self.target) {
+            match &mut self.driver {
+                Driver::Files(files) => files.write((files.backend.speed(), self.target))?,
+                Driver::Card(card) => card.set(self.target)?,
+            }
+            self.written = Some(self.target);
+            self.written_at = Some(now);
+        }
+        Ok(())
     }
 
     /// Takes the fan back if the SMC, the BIOS, or anyone else changed it, and
     /// warns once about a fan that doesn't turn.
-    fn check(&mut self, backend: Backend, now: Instant) -> Result<()> {
-        let taken = match backend {
-            Backend::AppleSmc => self.read("_manual")? != 1,
-            Backend::Pwm => self.read("_enable")? != 1,
-            Backend::MacSmcHwmon => false,
-        };
+    fn check(&mut self, now: Instant) -> Result<()> {
         let settled = self
             .written_at
             .is_none_or(|at| now.duration_since(at) >= SETTLE);
-        let moved =
-            settled && self.written.is_some() && self.read(backend.speed()).ok() != self.written;
+        let (taken, moved) = match &mut self.driver {
+            Driver::Files(files) => {
+                let taken = match files.backend {
+                    Backend::AppleSmc => files.read("_manual")? != 1,
+                    Backend::Pwm => files.read("_enable")? != 1,
+                    Backend::MacSmcHwmon => false,
+                };
+                let moved = settled
+                    && self.written.is_some()
+                    && files.read(files.backend.speed()).ok() != self.written;
+                if taken || (moved && files.backend == Backend::MacSmcHwmon) {
+                    files.write(files.backend.take())?;
+                }
+                (taken, moved)
+            }
+            Driver::Card(card) => {
+                let set = self.written.is_some_and(|speed| speed > 0);
+                (set && !card.is_held()?, false)
+            }
+        };
         if taken {
             eprintln!("{}: the firmware has the fan, taking it back", self.name);
         } else if moved {
@@ -200,19 +291,17 @@ impl Fan {
                 self.name
             );
         }
-        if taken || (moved && backend == Backend::MacSmcHwmon) {
-            self.write(backend.take())?;
-        }
         if taken || moved {
             self.written = None;
         }
 
-        let rpm = self.rpm().unwrap_or(0);
-        let turning = match backend {
-            Backend::AppleSmc | Backend::MacSmcHwmon => f64::from(rpm) >= self.limits.min / 2.0,
-            // A PC fan has no known RPM range, and may rest at 0.
-            Backend::Pwm => rpm > 0 || self.target == 0,
+        let rpm = self.rpm();
+        let turning = match self.unit() {
+            Unit::Rpm => f64::from(rpm.unwrap_or(0)) >= self.limits.min / 2.0,
+            // Its RPM range isn't known, and it may rest at 0.
+            Unit::Percent => rpm != Some(0) || self.target == 0,
         };
+        let rpm = rpm.unwrap_or(0);
         if turning {
             self.slow_since = None;
             self.stuck = false;
@@ -259,7 +348,6 @@ impl Lease {
 
 pub struct Fans {
     pub fans: Vec<Fan>,
-    backend: Backend,
     mode: Mode,
     lease: Option<Lease>,
     /// The SMC reports a new manual state with a delay, so the first check
@@ -302,7 +390,13 @@ impl Fans {
                 range.min,
                 range.max
             );
-            fans.push(Fan::new(smc, name, 0, name.to_owned(), input, range));
+            let driver = Driver::Files(Files {
+                backend: detect_backend(smc, name)?,
+                dir: smc.to_owned(),
+                control: name.to_owned(),
+                rpm: smc.join(input),
+            });
+            fans.push(Fan::new(name, 0, driver, range, range));
         }
         ensure!(!fans.is_empty(), "no fans in {}", smc.display());
         for c in config {
@@ -314,12 +408,12 @@ impl Fans {
             })?;
         }
         fans.sort_by(|a, b| a.name.cmp(&b.name));
-        let backend = detect_backend(smc, &fans[0])?;
 
-        if mode == Mode::Control && backend == Backend::MacSmcHwmon {
+        let gated = |fan: &Fan| matches!(&fan.driver, Driver::Files(f) if f.backend == Backend::MacSmcHwmon);
+        if mode == Mode::Control && fans.iter().any(gated) {
             enable_macsmc_fan_control(fan_control)?;
         }
-        Self::take_over(fans, backend, mode, None)
+        Self::take_over(fans, mode, None)
     }
 
     /// The PC fans of the config, each in a zone of its own, in its order; in
@@ -327,27 +421,28 @@ impl Fans {
     pub fn open_pwm(chip: &Path, config: &PwmConfig, mode: Mode) -> Result<Self> {
         let mut fans = Vec::new();
         for (zone, c) in config.fans.iter().enumerate() {
-            let mut fan = Fan::new(
-                chip,
-                &c.name,
-                zone,
-                format!("pwm{}", c.channel),
-                &format!("fan{}_input", c.channel),
-                FanRange {
-                    min: c.min,
-                    max: c.max,
-                },
-            );
-            fan.limits = FanRange {
-                min: 0.0,
-                max: 100.0,
+            let files = Files {
+                backend: Backend::Pwm,
+                dir: chip.to_owned(),
+                control: format!("pwm{}", c.channel),
+                rpm: chip.join(format!("fan{}_input", c.channel)),
             };
-            fan.scale = PWM_MAX / 100.0;
             for suffix in ["", "_enable"] {
-                fan.read(suffix)
+                files
+                    .read(suffix)
                     .with_context(|| format!("fan {}: channel {}", c.name, c.channel))?;
             }
-            fans.push(fan);
+            let range = FanRange {
+                min: c.min,
+                max: c.max,
+            };
+            fans.push(Fan::new(
+                &c.name,
+                zone,
+                Driver::Files(files),
+                range,
+                PERCENT,
+            ));
         }
 
         let watchdog = chip.join(PWM_WATCHDOG);
@@ -362,34 +457,35 @@ impl Fans {
             );
             None
         };
-        Self::take_over(fans, Backend::Pwm, mode, lease)
+        Self::take_over(fans, mode, lease)
     }
 
-    fn take_over(
-        fans: Vec<Fan>,
-        backend: Backend,
-        mode: Mode,
-        lease: Option<Lease>,
-    ) -> Result<Self> {
+    fn take_over(fans: Vec<Fan>, mode: Mode, lease: Option<Lease>) -> Result<Self> {
         // Before the first write, so an error hands back what was taken.
-        let fans = Self {
+        let mut fans = Self {
             fans,
-            backend,
             mode,
             lease,
             checked: Instant::now(),
         };
         if mode == Mode::Control {
-            for fan in &fans.fans {
-                fan.write(backend.take())?;
-            }
+            fans.fans.iter_mut().try_for_each(Fan::take)?;
         }
         Ok(fans)
     }
 
-    /// The unit of the fans' ranges.
-    pub fn unit(&self) -> Unit {
-        self.backend.unit()
+    /// Adds the fans of the config's graphics cards, each card in a zone of its
+    /// own from this one on. A card that isn't there yet can still show up.
+    pub fn add_cards(&mut self, config: &[CardConfig], first_zone: usize) {
+        for (zone, c) in (first_zone..).zip(config) {
+            let range = FanRange {
+                min: c.min,
+                max: c.max,
+            };
+            let driver = Driver::Card(CardFans::new(c.card));
+            self.fans
+                .push(Fan::new(&c.name, zone, driver, range, PERCENT));
+        }
     }
 
     /// Sets every fan to its zone's percent of its own range, writing only
@@ -408,16 +504,26 @@ impl Fans {
         }
         for fan in &mut self.fans {
             fan.target = fan.target_for(percents[fan.zone]);
-            if self.mode == Mode::DryRun {
+            let result = match (self.mode, &mut fan.driver) {
+                (Mode::Control, _) => fan.drive(check, now),
+                // Its speed can be read only once it was reached.
+                (Mode::DryRun, Driver::Card(card)) => card.reach(),
+                (Mode::DryRun, Driver::Files(_)) => Ok(()),
+            };
+            let Err(err) = result else {
+                fan.trouble = None;
                 continue;
+            };
+            if matches!(fan.driver, Driver::Files(_)) {
+                return Err(err);
             }
-            if check {
-                fan.check(self.backend, now)?;
-            }
-            if fan.written != Some(fan.target) {
-                fan.write((self.backend.speed(), fan.target))?;
-                fan.written = Some(fan.target);
-                fan.written_at = Some(now);
+            // The other fans go on without a graphics card, which looks after
+            // itself.
+            fan.written = None;
+            let trouble = format!("{err:#}");
+            if fan.trouble.as_ref() != Some(&trouble) {
+                eprintln!("{}: cannot set the fans: {trouble}", fan.name);
+                fan.trouble = Some(trouble);
             }
         }
         Ok(())
@@ -427,7 +533,7 @@ impl Fans {
     /// them. Only a fan they don't have goes back to the firmware.
     pub fn hand_over(mut self, next: &Self) {
         self.fans
-            .retain(|fan| next.fans.iter().all(|n| n.path("") != fan.path("")));
+            .retain(|fan| next.fans.iter().all(|n| !n.is_same(fan)));
         self.lease = None;
     }
 
@@ -435,10 +541,7 @@ impl Fans {
     pub fn reclaim(&mut self) -> Result<()> {
         self.checked = Instant::now();
         if self.mode == Mode::Control {
-            for fan in &mut self.fans {
-                fan.write(self.backend.take())?;
-                fan.written = None;
-            }
+            self.fans.iter_mut().try_for_each(Fan::take)?;
         }
         Ok(())
     }
@@ -452,8 +555,8 @@ impl Drop for Fans {
             return;
         }
         let mut released = true;
-        for fan in &self.fans {
-            if let Err(err) = fan.write(self.backend.release()) {
+        for fan in &mut self.fans {
+            if let Err(err) = fan.release() {
                 eprintln!("{}: {err:#}", fan.name);
                 released = false;
             }
@@ -480,17 +583,16 @@ fn write_number(path: &Path, value: u32) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn detect_backend(smc: &Path, first: &Fan) -> Result<Backend> {
-    if first.path("_manual").exists() {
+fn detect_backend(smc: &Path, fan: &str) -> Result<Backend> {
+    let has = |suffix: &str| smc.join(format!("{fan}{suffix}")).exists();
+    if has("_manual") {
         Ok(Backend::AppleSmc)
-    } else if first.path("_target").exists() {
+    } else if has("_target") {
         Ok(Backend::MacSmcHwmon)
     } else {
         bail!(
-            "{}: neither {}_manual nor {}_target found",
-            smc.display(),
-            first.name,
-            first.name
+            "{}: neither {fan}_manual nor {fan}_target found",
+            smc.display()
         );
     }
 }

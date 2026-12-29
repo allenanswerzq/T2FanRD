@@ -38,7 +38,7 @@ impl From<&CurveConfig> for CurveNumbers {
 struct Input {
     sensor: Sensor,
     last: Option<(Instant, f64)>,
-    error: Option<std::io::Error>,
+    error: Option<anyhow::Error>,
 }
 
 impl Curve {
@@ -118,7 +118,7 @@ impl Curve {
                     let why = input
                         .error
                         .as_ref()
-                        .map_or_else(|| "no reading".to_owned(), ToString::to_string);
+                        .map_or_else(|| "no reading".to_owned(), |err| format!("{err:#}"));
                     return Err(format!("{}: {why}", input.sensor.name));
                 }
             }

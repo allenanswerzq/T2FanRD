@@ -75,6 +75,9 @@ pub struct FanState {
     pub default_max: f64,
     pub limit_min: f64,
     pub limit_max: f64,
+    /// The lowest speed of a graphics card's fans when they are set at all. At
+    /// 0 the card runs them itself.
+    pub lowest: Option<f64>,
     /// The curves it follows, and the one that sets its speed now, if any
     /// asks for more than min.
     pub follows: Vec<String>,

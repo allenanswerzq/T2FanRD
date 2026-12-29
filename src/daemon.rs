@@ -59,13 +59,15 @@ impl Hardware {
             }
             curves => curves?,
         };
-        let fans = match &config.pwm {
+        let mut fans = match &config.pwm {
             Some(pwm) => Fans::open_pwm(&sensor::chip_dir(&pwm.chip)?, pwm, mode)?,
             None => Fans::open_smc(&sensor::smc_dir()?, &config.fans, mode)?,
         };
+        let zones = zones(config);
+        fans.add_cards(&config.cards, zones.len() - config.cards.len());
         Ok(Self {
             curves,
-            zones: zones(config),
+            zones,
             fans,
         })
     }
@@ -271,7 +273,7 @@ impl Daemon {
                 let default = fan_range(&self.default, &fan.name).unwrap_or(fan.limits);
                 FanState {
                     name: fan.name.clone(),
-                    unit: fans.unit(),
+                    unit: fan.unit(),
                     rpm: fan.rpm(),
                     percent: zone.percent,
                     min: fan.range.min,
@@ -280,6 +282,7 @@ impl Daemon {
                     default_max: default.max,
                     limit_min: fan.limits.min,
                     limit_max: fan.limits.max,
+                    lowest: fan.lowest(),
                     follows: zone.curves.iter().filter_map(name).collect(),
                     led_by: zone.led_by.as_ref().and_then(name),
                     stuck: fan.stuck,
@@ -323,13 +326,7 @@ impl Daemon {
         let fan = fan.with_context(|| format!("no fan {name}"))?;
         fan.set_range(range.unwrap_or(fan.limits))?;
         let FanRange { min, max } = fan.range;
-        if let Some(pwm) = &mut self.config.pwm {
-            for fan in pwm.fans.iter_mut().filter(|f| f.name == name) {
-                (fan.min, fan.max) = (min, max);
-            }
-        } else if let Some(fan) = self.config.fans.iter_mut().find(|f| f.name == name) {
-            (fan.min, fan.max) = (min, max);
-        } else {
+        if !self.config.set_fan_range(&name, min, max) {
             let name = name.clone();
             self.config.fans.push(FanConfig { name, min, max });
         }
@@ -370,16 +367,7 @@ fn curve<'a>(config: &'a Config, name: &str) -> Result<&'a CurveConfig> {
 
 /// The range the config gives a fan, if it does.
 fn fan_range(config: &Config, name: &str) -> Option<FanRange> {
-    let (min, max) = match &config.pwm {
-        Some(pwm) => {
-            let fan = pwm.fans.iter().find(|f| f.name == name)?;
-            (fan.min, fan.max)
-        }
-        None => {
-            let fan = config.fans.iter().find(|f| f.name == name)?;
-            (fan.min, fan.max)
-        }
-    };
+    let (min, max) = config.fan_range(name)?;
     Some(FanRange { min, max })
 }
 
@@ -433,21 +421,19 @@ impl Zone {
     }
 }
 
-/// One zone with every curve for a T2's fans, and one for each fan of a PC.
+/// One zone with every curve for a T2's fans or one for each fan of a PC, and
+/// then one for each graphics card.
 fn zones(config: &Config) -> Vec<Zone> {
     let all = 0..config.curves.len();
-    let followed: Vec<Vec<usize>> = match &config.pwm {
-        None => vec![all.collect()],
-        Some(pwm) => pwm
-            .fans
-            .iter()
-            .map(|fan| {
-                all.clone()
-                    .filter(|&i| fan.curves.contains(&config.curves[i].name))
-                    .collect()
-            })
-            .collect(),
+    let named = |names: &[String]| -> Vec<usize> {
+        let followed = |&i: &usize| names.contains(&config.curves[i].name);
+        all.clone().filter(followed).collect()
     };
+    let mut followed: Vec<Vec<usize>> = match &config.pwm {
+        None => vec![all.clone().collect()],
+        Some(pwm) => pwm.fans.iter().map(|fan| named(&fan.curves)).collect(),
+    };
+    followed.extend(config.cards.iter().map(|card| named(&card.curves)));
     followed
         .into_iter()
         .map(|curves| Zone::new(curves, config.output))
@@ -500,5 +486,38 @@ mod tests {
         assert_eq!((zone.demand, zone.led_by), (0.0, None));
         zone.update(now, &[None, Some(0.0), Some(0.0)]);
         assert_eq!((zone.percent, zone.led_by), (100.0, Some(0)));
+    }
+
+    #[test]
+    fn a_graphics_card_gets_a_zone_after_the_other_fans() {
+        const CURVES: &str = r#"
+            [[curve]]
+            name = "cpu"
+            sensors = ["k10temp:Tctl"]
+            low = 60
+            high = 90
+            [[curve]]
+            name = "gpu"
+            sensors = ["nvidia:gpu0"]
+            low = 60
+            high = 85
+            [[gpu]]
+            name = "gpu"
+            curves = ["gpu"]
+        "#;
+        const PWM: &str = r#"
+            [pwm]
+            chip = "nct6687"
+            [[pwm.fan]]
+            name = "cpu"
+            channel = 1
+            curves = ["cpu"]
+        "#;
+        let followed = |text: &str| -> Vec<Vec<usize>> {
+            let config = Config::parse(text).unwrap();
+            zones(&config).into_iter().map(|z| z.curves).collect()
+        };
+        assert_eq!(followed(CURVES), [vec![0, 1], vec![1]]);
+        assert_eq!(followed(&format!("{CURVES}{PWM}")), [vec![0], vec![1]]);
     }
 }

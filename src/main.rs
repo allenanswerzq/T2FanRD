@@ -9,6 +9,7 @@ mod curve;
 mod daemon;
 mod fan;
 mod file;
+mod nvidia;
 mod sensor;
 mod socket;
 

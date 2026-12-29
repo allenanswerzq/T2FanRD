@@ -2,6 +2,7 @@
 //! which change between boots, don't matter. The T2's SMC sensors are exposed
 //! as `macsmc_hwmon` on Linux 7.3+ and on the `APP0001` ACPI device under the
 //! legacy `applesmc` driver; the chip name `smc` matches whichever is present.
+//! NVIDIA's graphics cards have no hwmon chip and are found as `nvidia:gpu0`.
 
 use std::{
     fs::File,
@@ -9,7 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+
+use crate::nvidia::{self, Card};
 
 const ACPI_DEVICES: &str = "/sys/bus/acpi/devices";
 const HWMON_CLASS: &str = "/sys/class/hwmon";
@@ -18,13 +21,19 @@ const SMC_CHIP: &str = "smc";
 
 pub struct Sensor {
     pub name: String,
-    file: File,
+    source: Source,
+}
+
+enum Source {
+    File(File),
+    Card(Card),
 }
 
 impl Sensor {
     /// Opens `chip:label`, where label is the sensor's label, its file name
     /// (`temp1`), or a 4-character SMC key (`Th1H`) inside a `macsmc_hwmon`
-    /// label like `Right Fin Stack Temperature (Th1H)`.
+    /// label like `Right Fin Stack Temperature (Th1H)`. A graphics card may
+    /// show up later, so opening it always works.
     pub fn open(spec: &str) -> Result<Self> {
         Self::open_in(spec, Path::new(ACPI_DEVICES), Path::new(HWMON_CLASS))
     }
@@ -33,35 +42,51 @@ impl Sensor {
         let Some((chip, label)) = spec.split_once(':') else {
             bail!("sensor {spec}: expected chip:label");
         };
+        if chip == nvidia::CHIP {
+            let card = Card::named(label);
+            let card = card.with_context(|| format!("sensor {spec}: expected {chip}:gpu0"))?;
+            return Ok(Self {
+                name: spec.to_owned(),
+                source: Source::Card(card),
+            });
+        }
         let dir = resolve_chip(chip, acpi_devices, hwmon_root)?
             .with_context(|| format!("sensor {spec}: no chip {chip}"))?;
         let input = find_temp(&dir, label)
             .with_context(|| format!("sensor {spec}: chip {chip} has no {label}"))?;
-        let sensor = Self {
+        let file =
+            File::open(&input).with_context(|| format!("cannot open {}", input.display()))?;
+        read_file(&file).with_context(|| format!("cannot read {}", input.display()))?;
+        Ok(Self {
             name: spec.to_owned(),
-            file: File::open(&input).with_context(|| format!("cannot open {}", input.display()))?,
-        };
-        sensor
-            .read()
-            .with_context(|| format!("cannot read {}", input.display()))?;
-        Ok(sensor)
+            source: Source::File(file),
+        })
     }
 
     /// The temperature in degrees Celsius.
-    pub fn read(&self) -> std::io::Result<f64> {
-        let mut buf = [0u8; 16];
-        let n = self.file.read_at(&mut buf, 0)?;
-        std::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(|milli| milli as f64 / 1000.0)
-            .ok_or_else(|| std::io::Error::other("not a temperature"))
+    pub fn read(&mut self) -> Result<f64> {
+        match &mut self.source {
+            Source::File(file) => read_file(file),
+            Source::Card(card) => card.temp(),
+        }
     }
+}
+
+fn read_file(file: &File) -> Result<f64> {
+    let mut buf = [0u8; 16];
+    let n = file.read_at(&mut buf, 0)?;
+    std::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|milli| milli as f64 / 1000.0)
+        .ok_or_else(|| anyhow!("not a temperature"))
 }
 
 /// Every sensor a curve can use, as `chip:label`, and its temperature.
 pub fn list() -> Result<Vec<(String, Option<f64>)>> {
-    list_in(Path::new(ACPI_DEVICES), Path::new(HWMON_CLASS))
+    let mut found = list_in(Path::new(ACPI_DEVICES), Path::new(HWMON_CLASS))?;
+    found.extend(nvidia::temps());
+    Ok(found)
 }
 
 fn list_in(acpi_devices: &Path, hwmon_root: &Path) -> Result<Vec<(String, Option<f64>)>> {
@@ -260,10 +285,10 @@ mod tests {
 
         assert_eq!(find_smc_dir(&acpi, &hwmon).expect("find smc"), smc);
 
-        let by_smc = Sensor::open_in("smc:Th1H", &acpi, &hwmon).expect("open smc:Th1H");
+        let mut by_smc = Sensor::open_in("smc:Th1H", &acpi, &hwmon).expect("open smc:Th1H");
         assert!((by_smc.read().expect("read") - 48.1).abs() < 1e-9);
 
-        let by_full = Sensor::open_in(
+        let mut by_full = Sensor::open_in(
             "macsmc_hwmon:Right Fin Stack Temperature (Th1H)",
             &acpi,
             &hwmon,
@@ -271,7 +296,7 @@ mod tests {
         .expect("open full label");
         assert!((by_full.read().expect("read") - 48.1).abs() < 1e-9);
 
-        let by_stem = Sensor::open_in("macsmc_hwmon:temp27", &acpi, &hwmon).expect("open stem");
+        let mut by_stem = Sensor::open_in("macsmc_hwmon:temp27", &acpi, &hwmon).expect("open stem");
         assert!((by_stem.read().expect("read") - 48.1).abs() < 1e-9);
 
         let listed = list_in(&acpi, &hwmon).expect("list sensors");
@@ -295,7 +320,16 @@ mod tests {
         fs::write(smc.join("temp1_input"), "51500\n").expect("write input");
 
         assert_eq!(find_smc_dir(&acpi, &hwmon).expect("find smc"), smc);
-        let sensor = Sensor::open_in("smc:Th1H", &acpi, &hwmon).expect("open smc:Th1H");
+        let mut sensor = Sensor::open_in("smc:Th1H", &acpi, &hwmon).expect("open smc:Th1H");
         assert!((sensor.read().expect("read") - 51.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_graphics_card_can_be_named_before_it_is_there() {
+        let none = Path::new("/none");
+        assert!(Sensor::open_in("nvidia:gpu0", none, none).is_ok());
+        for wrong in ["nvidia:gpu", "nvidia:temp1", "nvidia:gpu-1"] {
+            assert!(Sensor::open_in(wrong, none, none).is_err(), "{wrong}");
+        }
     }
 }
