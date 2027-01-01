@@ -192,8 +192,13 @@ command and prints only an error.
 | `{"reset_fan":"case"}`, `{"reset_curve":"cpu"}` | Back to what the config file said when the daemon started or when it was last edited by hand. |
 | `{"full_speed":true}` | Every fan at its maximum, until it is turned off or the daemon stops. |
 
-In the state, `lowest` is there for a graphics card's fans: the lowest speed they
-can be set to above 0.
+In the state, `cpu` names what keeps the processor busy: `percent` of all its
+cores together, and up to 8 `programs` with their `name`, how many `processes`
+each has, and the `percent` they use together, over the last few seconds. It is
+null in the first second, and measured only while a client is there.
+
+`lowest` is there for a graphics card's fans: the lowest speed they can be set to
+above 0.
 
 ### NixOS
 Add this repo to your flake inputs, the module `<name-of-input>.nixosModules.t2fanrd`

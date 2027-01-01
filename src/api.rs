@@ -50,6 +50,8 @@ pub struct State {
     pub notice: Option<String>,
     pub fans: Vec<FanState>,
     pub curves: Vec<CurveState>,
+    /// What keeps the processor busy. None in the first second a client is there.
+    pub cpu: Option<CpuState>,
 }
 
 /// The unit of a fan's range: percent of full power on a PC, RPM on a Mac.
@@ -110,6 +112,22 @@ pub struct CurveNumbers {
     pub average: f64,
     pub hysteresis: f64,
     pub exponent: f64,
+}
+
+/// How busy the processor is, in percent of all its cores together, and the
+/// programs that use the most of it, over the last few seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuState {
+    pub percent: f64,
+    pub programs: Vec<ProgramState>,
+}
+
+/// The processes of one program together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramState {
+    pub name: String,
+    pub processes: usize,
+    pub percent: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

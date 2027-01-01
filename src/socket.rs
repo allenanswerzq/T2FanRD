@@ -49,9 +49,10 @@ impl Server {
     /// Opens the socket for root and, if given, the members of a group.
     pub fn bind(path: &Path, group: Option<&str>) -> Result<Self> {
         remove_stale(path)?;
-        // Nobody else can connect until the group and the mode are set.
+        // Nobody else can connect until the group and the mode are set. The tests
+        // have more threads, whose new folders this leaves usable.
         // SAFETY: umask has no preconditions, and the daemon has one thread.
-        let old = unsafe { libc::umask(0o177) };
+        let old = unsafe { libc::umask(0o077) };
         let listener = UnixListener::bind(path);
         // SAFETY: as above.
         unsafe { libc::umask(old) };
@@ -362,6 +363,7 @@ mod tests {
             notice: None,
             fans: Vec::new(),
             curves: Vec::new(),
+            cpu: None,
         }
     }
 

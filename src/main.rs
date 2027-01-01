@@ -5,6 +5,7 @@
 mod api;
 mod config;
 mod control;
+mod cpu;
 mod curve;
 mod daemon;
 mod fan;
@@ -39,6 +40,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::{
     config::Config,
+    cpu::CpuMeter,
     daemon::Daemon,
     fan::Mode,
     socket::{Served, Server},
@@ -162,6 +164,7 @@ fn drive(cli: &Cli) -> Result<()> {
     }
     let mut daemon = Daemon::open(path, mode, cli.full_speed)?;
     let mut server = open_socket(cli, daemon.config(), mode)?;
+    let mut cpu = CpuMeter::new(Path::new("/proc"));
     let mut reported: Option<Instant> = None;
     let mut news = false;
 
@@ -180,8 +183,10 @@ fn drive(cli: &Cli) -> Result<()> {
                 daemon.trace();
             }
         }
-        if let Some(server) = server.as_mut().filter(|s| s.has_clients() && (due || news)) {
-            server.publish(daemon.state());
+        match server.as_mut().filter(|s| s.has_clients()) {
+            Some(server) if due || news => server.publish(daemon.state(cpu.measure(now))),
+            Some(_) => {}
+            None => cpu.rest(),
         }
 
         let interval = Duration::from_secs_f64(daemon.config().interval);

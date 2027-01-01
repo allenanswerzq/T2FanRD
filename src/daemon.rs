@@ -10,7 +10,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 
 use crate::{
-    api::{Command, CurveNumbers, FanState, State},
+    api::{Command, CpuState, CurveNumbers, FanState, State},
     config::{Config, CurveConfig, FanConfig, OutputConfig},
     control::Control,
     curve::Curve,
@@ -258,7 +258,8 @@ impl Daemon {
         }
     }
 
-    pub fn state(&self) -> State {
+    /// The state for the socket's clients, with what keeps the processor busy.
+    pub fn state(&self, cpu: Option<CpuState>) -> State {
         let Hardware {
             curves,
             zones,
@@ -300,6 +301,7 @@ impl Daemon {
                 .zip(&self.default.curves)
                 .map(|(curve, default)| curve.state(CurveNumbers::from(default)))
                 .collect(),
+            cpu,
         }
     }
 
